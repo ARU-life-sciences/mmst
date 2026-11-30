@@ -1,0 +1,208 @@
+//! Hi-C contacts from aligned CRAM, decoding only flags, positions, mapping
+//! quality, mate fields and the SA/MQ tags.
+//!
+//! Pairs: primary, mapped, both mates mapped, counted once (from read 1),
+//! duplicates dropped unless asked, MAPQ (and the mate's, from `MQ:i` when
+//! present) at least the minimum. Chimeric reads: an unpaired primary
+//! record's `SA:Z` alignments each give a contact with it. ToL Hi-C CRAMs
+//! from 2022 to mid-2025 hold read 1 only (bwa-mem2 `-p` with two FASTQs),
+//! so there chimeric reads are the only contacts.
+
+use crate::cram::{Container, Reader, Record, Want, decode_slice};
+use crate::error::Result;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::io::Read;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Contact {
+    pub r1: u32,
+    /// 1-based leftmost positions
+    pub p1: u32,
+    pub r2: u32,
+    pub p2: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContactOptions {
+    pub min_mapq: u8,
+    pub keep_duplicates: bool,
+    /// contacts from SA:Z of unpaired primary records
+    pub chimeric: bool,
+    /// containers decoded together
+    pub batch: usize,
+}
+
+impl Default for ContactOptions {
+    fn default() -> Self {
+        Self { min_mapq: 10, keep_duplicates: false, chimeric: true, batch: 64 }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContactStats {
+    pub containers: u64,
+    pub records: u64,
+    pub primary: u64,
+    pub paired: u64,
+    pub duplicates: u64,
+    pub low_mapq: u64,
+    pub pair_contacts: u64,
+    pub chimeric_contacts: u64,
+}
+
+impl ContactStats {
+    fn add(&mut self, o: &ContactStats) {
+        self.containers += o.containers;
+        self.records += o.records;
+        self.primary += o.primary;
+        self.paired += o.paired;
+        self.duplicates += o.duplicates;
+        self.low_mapq += o.low_mapq;
+        self.pair_contacts += o.pair_contacts;
+        self.chimeric_contacts += o.chimeric_contacts;
+    }
+}
+
+/// Integer value of a stored tag (BAM binary types c C s S i I).
+pub fn tag_int(ty: u8, v: &[u8]) -> Option<i64> {
+    Some(match (ty, v.len()) {
+        (b'c', 1..) => v[0] as i8 as i64,
+        (b'C', 1..) => v[0] as i64,
+        (b's', 2..) => i16::from_le_bytes([v[0], v[1]]) as i64,
+        (b'S', 2..) => u16::from_le_bytes([v[0], v[1]]) as i64,
+        (b'i', 4..) => i32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64,
+        (b'I', 4..) => u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64,
+        _ => return None,
+    })
+}
+
+/// SA:Z entries: (reference name, 1-based position, mapping quality).
+pub fn parse_sa(v: &[u8]) -> Vec<(&str, u32, u8)> {
+    let s = std::str::from_utf8(v).unwrap_or("").trim_end_matches('\0');
+    s.split(';')
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let f: Vec<&str> = e.split(',').collect();
+            if f.len() < 6 {
+                return None;
+            }
+            Some((f[0], f[1].parse().ok()?, f[4].parse().ok()?))
+        })
+        .collect()
+}
+
+fn container_contacts(
+    c: &Container,
+    o: &ContactOptions,
+    names: &HashMap<String, u32>,
+) -> Result<(Vec<Contact>, ContactStats)> {
+    let mut st = ContactStats { containers: 1, ..Default::default() };
+    let mut out = Vec::new();
+    if c.n_records <= 0 {
+        return Ok((out, st));
+    }
+    let (ch, slices) = c.parse()?;
+    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"] };
+    for s in &slices {
+        for r in decode_slice(&ch, s, &want)? {
+            st.records += 1;
+            one(&r, o, names, &mut st, &mut out);
+        }
+    }
+    Ok((out, st))
+}
+
+fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut ContactStats, out: &mut Vec<Contact>) {
+    if r.flag & (0x4 | 0x100 | 0x800) != 0 || r.ref_id < 0 {
+        return;
+    }
+    st.primary += 1;
+    if r.flag & 0x400 != 0 && !o.keep_duplicates {
+        st.duplicates += 1;
+        return;
+    }
+    if r.mapq < o.min_mapq {
+        st.low_mapq += 1;
+        return;
+    }
+    if r.flag & 0x1 != 0 {
+        st.paired += 1;
+        if r.flag & 0x8 != 0 || r.flag & 0x40 == 0 || r.mate_ref < 0 {
+            return;
+        }
+        if let Some(t) = r.tags.iter().find(|t| &t.0 == b"MQ")
+            && tag_int(t.1, &t.2).is_some_and(|q| q < o.min_mapq as i64)
+        {
+            return;
+        }
+        out.push(Contact { r1: r.ref_id as u32, p1: r.pos as u32, r2: r.mate_ref as u32, p2: r.mate_pos as u32 });
+        st.pair_contacts += 1;
+    } else if o.chimeric
+        && let Some(sa) = r.tag(b"SA")
+    {
+        for (name, pos, q) in parse_sa(sa) {
+            if q < o.min_mapq {
+                continue;
+            }
+            if let Some(&id) = names.get(name) {
+                out.push(Contact { r1: r.ref_id as u32, p1: r.pos as u32, r2: id, p2: pos });
+                st.chimeric_contacts += 1;
+            }
+        }
+    }
+}
+
+/// Streams the contacts of a CRAM to `sink`, in file order, decoding
+/// containers in parallel batches on rayon's pool.
+pub fn contacts<R: Read>(
+    reader: &mut Reader<R>,
+    o: &ContactOptions,
+    mut sink: impl FnMut(&[Contact]),
+) -> Result<ContactStats> {
+    let names: HashMap<String, u32> =
+        reader.header.refs.iter().enumerate().map(|(i, (n, _))| (n.clone(), i as u32)).collect();
+    let mut total = ContactStats::default();
+    loop {
+        let mut batch = Vec::with_capacity(o.batch);
+        while batch.len() < o.batch.max(1) {
+            match reader.next_container()? {
+                Some(c) => batch.push(c),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let done = batch.len() < o.batch.max(1);
+        let res: Vec<Result<(Vec<Contact>, ContactStats)>> =
+            batch.par_iter().map(|c| container_contacts(c, o, &names)).collect();
+        for r in res {
+            let (cs, st) = r?;
+            sink(&cs);
+            total.add(&st);
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sa_entries() {
+        let v = b"chr2,1000,+,50M100S,60,0;chr3,5,-,20S80M,3,1;\0";
+        assert_eq!(parse_sa(v), vec![("chr2", 1000, 60), ("chr3", 5, 3)]);
+    }
+
+    #[test]
+    fn tag_ints() {
+        assert_eq!(tag_int(b'C', &[200]), Some(200));
+        assert_eq!(tag_int(b'c', &[0xFF]), Some(-1));
+        assert_eq!(tag_int(b'i', &60i32.to_le_bytes()), Some(60));
+    }
+}
