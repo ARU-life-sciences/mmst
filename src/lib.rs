@@ -25,6 +25,7 @@ pub mod encoding;
 pub mod error;
 pub mod hic;
 pub mod io;
+pub mod par;
 pub mod rans;
 pub mod rans_nx16;
 

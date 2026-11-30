@@ -103,7 +103,7 @@ fn container_contacts(
         return Ok((out, st));
     }
     let (ch, slices) = c.parse()?;
-    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"] };
+    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"], ..Default::default() };
     for s in &slices {
         for r in decode_slice(&ch, s, &want)? {
             st.records += 1;

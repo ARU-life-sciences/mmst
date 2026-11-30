@@ -362,6 +362,9 @@ pub struct Want {
     pub mate: bool,
     /// tags to keep, by name (any type)
     pub tags: Vec<[u8; 2]>,
+    /// bases of unmapped reads (raw read files; mapped reads would need the
+    /// reference and are left empty)
+    pub seq: bool,
 }
 
 /// A decoded record, holding only what was asked for.
@@ -381,6 +384,8 @@ pub struct Record {
     pub next_frag: i32,
     /// (name, type, value as stored)
     pub tags: Vec<([u8; 2], u8, Vec<u8>)>,
+    /// bases (unmapped reads, when asked for)
+    pub seq: Vec<u8>,
 }
 
 impl Record {
@@ -403,6 +408,10 @@ fn plan(ch: &CompressionHeader, want: &Want) -> Plan {
     }
     if want.mapq {
         d[ds::MQ] = true;
+    }
+    if want.seq {
+        d[ds::BA] = true;
+        d[ds::RL] = true;
     }
     if want.mate {
         for s in [ds::MF, ds::NS, ds::NP, ds::TS, ds::NF] {
@@ -605,8 +614,12 @@ pub fn decode_slice(ch: &CompressionHeader, slice: &Slice, want: &Want) -> Resul
         } else {
             r.mapq = 0;
             if cf & 0x8 == 0 && p.d[ds::BA] {
-                buf.clear();
-                st.bytes(&e[ds::BA], rl, &mut buf)?;
+                if want.seq {
+                    st.bytes(&e[ds::BA], rl, &mut r.seq)?;
+                } else {
+                    buf.clear();
+                    st.bytes(&e[ds::BA], rl, &mut buf)?;
+                }
             }
             if cf & 0x1 != 0 && p.d[ds::QS] {
                 buf.clear();

@@ -57,7 +57,7 @@ fn view(file: &str, limit: u64) -> mmst::Result<()> {
     let mut r = mmst::open_cram(file)?;
     let names: Vec<String> = r.header.refs.iter().map(|x| x.0.clone()).collect();
     let name = |i: i32| if i >= 0 { names.get(i as usize).map(|s| s.as_str()).unwrap_or("?") } else { "*" };
-    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"] };
+    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"], ..Default::default() };
     let mut w = BufWriter::new(std::io::stdout().lock());
     let mut n = 0u64;
     'outer: while let Some(c) = r.next_container()? {
