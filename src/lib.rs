@@ -26,6 +26,7 @@ pub mod error;
 pub mod hic;
 pub mod io;
 pub mod rans;
+pub mod rans_nx16;
 
 pub use cram::{Reader, Record, SamHeader, Want};
 pub use error::{Error, Result};

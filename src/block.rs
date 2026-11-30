@@ -62,7 +62,13 @@ impl RawBlock<'_> {
                 flate2::read::MultiGzDecoder::new(self.data).read_to_end(&mut v)?;
                 v
             }
+            2 => {
+                let mut v = Vec::with_capacity(self.raw_size);
+                bzip2::read::MultiBzDecoder::new(self.data).read_to_end(&mut v)?;
+                v
+            }
             4 => crate::rans::decode_4x8(self.data)?,
+            5 => crate::rans_nx16::decode_nx16(self.data, self.raw_size)?,
             m => {
                 return Err(Error::Unsupported(format!(
                     "block compression {} (method {m}) in block {}",

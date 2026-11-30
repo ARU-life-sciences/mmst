@@ -155,38 +155,55 @@ fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut Co
 
 /// Streams the contacts of a CRAM to `sink`, in file order, decoding
 /// containers in parallel batches on rayon's pool.
-pub fn contacts<R: Read>(
+pub fn contacts<R: Read + Send>(
     reader: &mut Reader<R>,
     o: &ContactOptions,
     mut sink: impl FnMut(&[Contact]),
 ) -> Result<ContactStats> {
     let names: HashMap<String, u32> =
         reader.header.refs.iter().enumerate().map(|(i, (n, _))| (n.clone(), i as u32)).collect();
-    let mut total = ContactStats::default();
-    loop {
-        let mut batch = Vec::with_capacity(o.batch);
-        while batch.len() < o.batch.max(1) {
-            match reader.next_container()? {
-                Some(c) => batch.push(c),
-                None => break,
+    let bsz = o.batch.max(1);
+    // a reader thread keeps two batches of containers ahead of decoding
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Container>>>(2);
+    std::thread::scope(|sc| {
+        sc.spawn(move || {
+            loop {
+                let mut batch = Vec::with_capacity(bsz);
+                let mut end = false;
+                while batch.len() < bsz {
+                    match reader.next_container() {
+                        Ok(Some(c)) => batch.push(c),
+                        Ok(None) => {
+                            end = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                if !batch.is_empty() && tx.send(Ok(batch)).is_err() {
+                    return;
+                }
+                if end {
+                    return;
+                }
+            }
+        });
+        let mut total = ContactStats::default();
+        for msg in rx {
+            let batch = msg?;
+            let res: Vec<Result<(Vec<Contact>, ContactStats)>> =
+                batch.par_iter().map(|c| container_contacts(c, o, &names)).collect();
+            for r in res {
+                let (cs, st) = r?;
+                sink(&cs);
+                total.add(&st);
             }
         }
-        if batch.is_empty() {
-            break;
-        }
-        let done = batch.len() < o.batch.max(1);
-        let res: Vec<Result<(Vec<Contact>, ContactStats)>> =
-            batch.par_iter().map(|c| container_contacts(c, o, &names)).collect();
-        for r in res {
-            let (cs, st) = r?;
-            sink(&cs);
-            total.add(&st);
-        }
-        if done {
-            break;
-        }
-    }
-    Ok(total)
+        Ok(total)
+    })
 }
 
 #[cfg(test)]
