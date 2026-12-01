@@ -246,3 +246,21 @@ fn cram_written_by_mmst_reads_back() {
         }
     }
 }
+
+#[test]
+fn contacts_from_bam_match_cram() {
+    let o = mmst::hic::ContactOptions::default();
+    let mut a = Vec::new();
+    let mut r = mmst::open_cram(data("v30.cram")).expect("cram");
+    mmst::hic::contacts(&mut r, &o, |cs| a.extend_from_slice(cs)).expect("contacts");
+    for f in ["v30.bam", "v30.cram", "expected.sam"] {
+        let mut b = Vec::new();
+        let mut r2 = mmst::open(data(f)).expect("open");
+        mmst::hic::contacts_any(&mut r2, &o, |cs| b.extend_from_slice(cs)).expect("contacts_any");
+        let (mut x, mut y) = (a.clone(), b);
+        x.sort();
+        y.sort();
+        assert!(!x.is_empty());
+        assert_eq!(x, y, "{f}");
+    }
+}

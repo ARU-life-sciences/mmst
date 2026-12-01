@@ -38,11 +38,18 @@ pub struct ContactOptions {
     pub chimeric: bool,
     /// containers decoded together
     pub batch: usize,
+    /// Keep only reads with at most this many differences from the
+    /// reference (`NM:i`), and take pair contacts from read 1 and read 2
+    /// alike, each passing read giving its own. For hybrid samples mapped
+    /// to one parent's assembly (a mule on donkey): the other parent's
+    /// reads differ, and its centromeres sit elsewhere. Needs `NM:i` in
+    /// the records (BAM and SAM from bwa have it; CRAM may not store it).
+    pub max_nm: Option<u32>,
 }
 
 impl Default for ContactOptions {
     fn default() -> Self {
-        Self { min_mapq: 10, keep_duplicates: false, chimeric: true, batch: 64 }
+        Self { min_mapq: 10, keep_duplicates: false, chimeric: true, batch: 64, max_nm: None }
     }
 }
 
@@ -119,7 +126,7 @@ fn container_contacts(
         return Ok((out, st));
     }
     let (ch, slices) = c.parse()?;
-    let want = contact_want();
+    let want = contact_want(o);
     thread_local! {
         static BUF: std::cell::RefCell<crate::cram::Records> = std::cell::RefCell::new(crate::cram::Records::new());
     }
@@ -139,8 +146,12 @@ fn container_contacts(
 }
 
 /// The fields contacts read: flags, MAPQ, mates and the SA and MQ tags.
-fn contact_want() -> Want {
-    Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"], ..Default::default() }
+fn contact_want(o: &ContactOptions) -> Want {
+    let mut tags = vec![*b"SA", *b"MQ"];
+    if o.max_nm.is_some() {
+        tags.push(*b"NM");
+    }
+    Want { mapq: true, mate: true, tags, ..Default::default() }
 }
 
 fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut ContactStats, out: &mut Vec<Contact>) {
@@ -156,9 +167,17 @@ fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut Co
         st.low_mapq += 1;
         return;
     }
+    if let Some(m) = o.max_nm
+        && r.tag_int(b"NM").is_none_or(|nm| nm > m as i64)
+    {
+        return;
+    }
     if r.flag & 0x1 != 0 {
         st.paired += 1;
-        if r.flag & 0x8 != 0 || r.flag & 0x40 == 0 || r.mate_ref < 0 {
+        // one contact per pair, from read 1; with max_nm, from each read
+        // that passes
+        let from_this = r.flag & 0x40 != 0 || o.max_nm.is_some();
+        if r.flag & 0x8 != 0 || !from_this || r.mate_ref < 0 {
             return;
         }
         if r.tag_int(b"MQ").is_some_and(|q| q < o.min_mapq as i64)
@@ -200,7 +219,7 @@ pub fn contacts<R: Read + Send>(
                 let mut batch = Vec::with_capacity(bsz);
                 let mut end = false;
                 while batch.len() < bsz {
-                    match reader.next_container_for(&contact_want()) {
+                    match reader.next_container_for(&contact_want(o)) {
                         Ok(Some(c)) => batch.push(c),
                         Ok(None) => {
                             end = true;
@@ -233,6 +252,36 @@ pub fn contacts<R: Read + Send>(
         }
         Ok(total)
     })
+}
+
+/// [`contacts`] for any input ([`crate::Source`]: CRAM, BAM or SAM), chunks
+/// decoded on rayon's pool. For BAM and SAM every byte is read; CRAM is
+/// faster through [`contacts`], which reads only the blocks it needs.
+pub fn contacts_any<S: crate::Source>(reader: &mut S, o: &ContactOptions, mut sink: impl FnMut(&[Contact])) -> Result<ContactStats> {
+    let names: HashMap<String, u32> =
+        reader.header().refs.iter().enumerate().map(|(i, (n, _))| (n.clone(), i as u32)).collect();
+    let mut total = ContactStats::default();
+    crate::par::for_each_container_with(
+        reader,
+        4 * rayon::current_num_threads(),
+        &contact_want(o),
+        &crate::cram::Context::default(),
+        |_, recs| {
+            let mut st = ContactStats { containers: 1, ..Default::default() };
+            let mut out = Vec::new();
+            for r in recs {
+                st.records += 1;
+                one(r, o, &names, &mut st, &mut out);
+            }
+            Ok((out, st))
+        },
+        |(cs, st): (Vec<Contact>, ContactStats)| {
+            sink(&cs);
+            total.add(&st);
+            true
+        },
+    )?;
+    Ok(total)
 }
 
 #[cfg(test)]

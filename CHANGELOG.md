@@ -11,6 +11,12 @@
   for their bases (`Context::require_reference`; the library default is
   unchanged).
 - `blocks` no longer panics when its output pipe closes.
+- `hic::contacts_any`: Hi-C contacts from any input (BAM, SAM or CRAM)
+  through the parallel walkers; `contacts` stays the faster CRAM path.
+- `ContactOptions::max_nm`: keep only reads with at most this many
+  differences from the reference (`NM:i`) and take contacts from both
+  mates, for hybrid samples mapped to one parent's assembly. `NM` is
+  decoded only when this is set.
 
 ## 0.2.0 (Perebea) - 2026-12-01
 
