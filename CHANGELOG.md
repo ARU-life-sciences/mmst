@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Help: `mmst help COMMAND` or `mmst COMMAND --help` for every command
+  (options, defaults, output columns, examples), `mmst help performance`,
+  and `mmst --version`. `mmst COMMAND` without a file prints its help.
+- Unknown options and commands are errors instead of being ignored.
+- `view`, `fastq` and CRAM writing stop with an error when mapped CRAM
+  reads need the reference and `-T` is missing, instead of printing `=`
+  for their bases (`Context::require_reference`; the library default is
+  unchanged).
+- `blocks` no longer panics when its output pipe closes.
+
 ## 0.2.0 (Perebea) - 2026-12-01
 
 Full records, every CRAM 3.1 profile, BAM and SAM input, CRAM 3.1 writing,

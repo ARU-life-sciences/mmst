@@ -701,6 +701,10 @@ pub struct Context<'a> {
     /// default, as htslib does, so a wrong reference is an error rather
     /// than wrong bases).
     pub skip_md5: bool,
+    /// Make a missing reference an error ([`Error::Reference`]) when mapped
+    /// reads' bases are wanted and the file does not embed it, instead of
+    /// giving `=` for bases that match the reference.
+    pub require_reference: bool,
 }
 
 /// A decoded record, holding only what was asked for.
@@ -1177,7 +1181,15 @@ pub fn decode_slice_into(ch: &CompressionHeader, slice: &Slice, want: &Want, ctx
             let bases = std::sync::Arc::new(b.decode()?);
             return Ok(Some(RefWin { bases, start, end: (start + span - 1).min(len) }));
         }
-        let (Some(r), Some(h)) = (ctx.reference, ctx.header) else { return Ok(None) };
+        let (Some(r), Some(h)) = (ctx.reference, ctx.header) else {
+            if ctx.require_reference {
+                let name = ctx.header.and_then(|h| h.refs.get(id as usize)).map_or("?", |x| x.0.as_str());
+                return Err(Error::Reference(format!(
+                    "the bases of reads mapped to {name} are stored against the reference, which the file does not include: give it with -T REF.fa"
+                )));
+            }
+            return Ok(None);
+        };
         let Some((name, ln)) = h.refs.get(id as usize) else {
             return Err(Error::Reference(format!("reference ID {id} not in the header")));
         };

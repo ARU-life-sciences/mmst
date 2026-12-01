@@ -6,31 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 use std::process::exit;
 
-const USAGE: &str = concat!("mmst ", env!("CARGO_PKG_VERSION"), ": my minimal SAM/BAM/CRAM toolkit
-
-usage:
-Files may be CRAM, BAM or SAM (plain or gzip) unless .cram is required.
-
-  mmst view FILE.cram [REGION...] [-T REF.fa] [-h|-H] [-f FLAGS] [-F FLAGS] [-q MAPQ] [-n N] [-j THREADS]
-                                       SAM, as samtools view (-h with header, -H header only);
-                                       -o OUT.cram [--write-index] [-l 5] [--cram-version 3.1|3.0]
-                                       writes CRAM instead (3.1 by default, as samtools 1.22+);
-                                       regions (chr, chr:from-to, *) through FILE.cram.crai
-  mmst flagstat FILE.cram [-j THREADS] counts by flag, as samtools flagstat
-  mmst idxstats FILE.cram [-j THREADS] mapped/unmapped per reference, as samtools idxstats
-  mmst depth FILE.cram [-w 10000] [-Q MAPQ] [-F 0xF04] [-j THREADS]
-                                       aligned bases per window: name start end bases mean (BED)
-  mmst fastq FILE.cram [-T REF.fa] [-o OUT | -1 R1 -2 R2 [-0 OTHER]] [-l 3] [-n|-N] [-F 0x900] [-j THREADS]
-                                       FASTQ, as samtools fastq (/1 /2 added unless -n, or with
-                                       -1/-2 unless -N); outputs ending .gz/.bgz are BGZF-compressed
-                                       on all threads at level -l
-  mmst index FILE.cram [-o OUT.crai]  the CRAM index (default FILE.cram.crai), as samtools index
-  mmst contacts FILE.cram [-q MAPQ] [-j THREADS] [--keep-dup] [--no-chimeric] [--summary]
-                                       Hi-C contacts: ref1 pos1 ref2 pos2 (TSV)
-  mmst blocks FILE.cram [-c N]         compression method and bytes per block content id
-
-Threads default to all cores (-j). Only the fields a command needs are decoded,
-and blocks it does not need are skipped on disk.");
+mod help;
 
 fn die(msg: &str) -> ! {
     eprintln!("mmst: {msg}");
@@ -39,47 +15,70 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("{USAGE}");
-        return;
+    let first = args.first().map(String::as_str);
+    match first {
+        None | Some("-h" | "--help") => {
+            println!("{}", help::OVERVIEW);
+            return;
+        }
+        Some("-V" | "--version") => {
+            println!("mmst {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("help") => {
+            match args.get(1) {
+                None => println!("{}", help::OVERVIEW),
+                Some(t) => match help::page(t) {
+                    Some(p) => println!("{p}"),
+                    None => die(&format!("no help on '{t}'; commands: view flagstat idxstats depth fastq index contacts blocks; or: mmst help performance")),
+                },
+            }
+            return;
+        }
+        _ => {}
     }
     let cmd = args[0].as_str();
-    // the first argument that is neither an option nor an option's value
-    const WITH_VALUE: [&str; 15] = [
-        "-T",
-        "-n",
-        "-j",
-        "-q",
-        "-c",
-        "-w",
-        "-Q",
-        "-F",
-        "-f",
-        "-o",
-        "-1",
-        "-2",
-        "-0",
-        "-l",
-        "--cram-version",
-    ];
-    let positional: Vec<&String> = (1..args.len())
-        .filter(|&i| {
-            let prev = args[i - 1].as_str();
-            // fastq's -n is a switch (no /1 /2), view's -n takes a count
-            let takes_value = WITH_VALUE.contains(&prev) && !(cmd == "fastq" && prev == "-n");
-            (!args[i].starts_with('-') || args[i] == "-") && !takes_value
-        })
-        .map(|i| &args[i])
-        .collect();
-    let file = *positional.first().unwrap_or_else(|| die("missing FILE"));
-    let regions: Vec<String> = positional[1..].iter().map(|s| s.to_string()).collect();
-    let opt = |k: &str| {
-        args.iter()
-            .position(|a| a == k)
-            .and_then(|i| args.get(i + 1))
-            .map(|s| s.as_str())
+    let Some(spec) = help::spec(cmd) else {
+        die(&format!("unknown command '{cmd}' (mmst --help lists the commands)"));
     };
-    let flag = |k: &str| args.iter().any(|a| a == k);
+    let page = help::page(cmd).expect("every command has a page");
+    // view's -h is samtools' "with header"; elsewhere it is help
+    if args.iter().any(|a| a == "--help" || (a == "-h" && cmd != "view")) {
+        println!("{page}");
+        return;
+    }
+    // options against the command's list; the rest is FILE and regions
+    let mut given: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with('-') && a != "-" {
+            let Some(&(name, value)) = spec.iter().find(|(n, _)| *n == a) else {
+                die(&format!("{cmd}: unknown option {a} (mmst {cmd} --help lists them)"));
+            };
+            let v = if value {
+                i += 1;
+                Some(args.get(i).map(String::as_str).unwrap_or_else(|| die(&format!("{cmd}: {name} needs a value"))))
+            } else {
+                None
+            };
+            given.push((name, v));
+        } else {
+            positional.push(a);
+        }
+        i += 1;
+    }
+    let Some(&file) = positional.first() else {
+        eprintln!("{page}");
+        exit(1);
+    };
+    if cmd != "view" && positional.len() > 1 {
+        die(&format!("{cmd}: one FILE only (got {})", positional[1..].join(" ")));
+    }
+    let regions: Vec<String> = positional[1..].iter().map(|s| s.to_string()).collect();
+    let opt = |k: &str| given.iter().rev().find(|(n, _)| *n == k).and_then(|(_, v)| *v);
+    let flag = |k: &str| given.iter().any(|(n, _)| *n == k);
     if let Some(j) = opt("-j") {
         let n: usize = j.parse().unwrap_or_else(|_| die("bad -j"));
         rayon::ThreadPoolBuilder::new()
@@ -178,7 +177,7 @@ fn main() {
                 .map(|n| n.parse().unwrap_or(usize::MAX))
                 .unwrap_or(usize::MAX),
         ),
-        _ => die(&format!("unknown command {cmd}\n{USAGE}")),
+        _ => unreachable!("commands are checked above"),
     };
     match res {
         Err(mmst::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
@@ -220,6 +219,7 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
         header: Some(&header),
         reference,
         name_prefix: &prefix,
+        require_reference: true,
         ..Default::default()
     };
     let wo = mmst::write::Options {
@@ -335,6 +335,7 @@ fn view(file: &str, o: &ViewOpts) -> mmst::Result<()> {
         header: Some(&header),
         reference: fasta.as_ref().map(|f| f as &dyn mmst::Reference),
         name_prefix: &prefix,
+        require_reference: true,
         ..Default::default()
     };
     let want = Want::all();
@@ -591,6 +592,7 @@ fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
         header: Some(&header),
         reference: fasta.as_ref().map(|f| f as &dyn mmst::Reference),
         name_prefix: &prefix,
+        require_reference: true,
         ..Default::default()
     };
     let split = o.read1.is_some() || o.read2.is_some();
@@ -719,11 +721,12 @@ fn blocks(file: &str, limit: usize) -> mmst::Result<()> {
             e.2 += b.raw_size as u64;
         }
     }
-    println!("type\tcontent_id\tmethod\tblocks\tbytes\traw_bytes");
+    let mut w = BufWriter::new(std::io::stdout().lock());
+    writeln!(w, "type\tcontent_id\tmethod\tblocks\tbytes\traw_bytes")?;
     for ((t, id), ms) in m {
         for (meth, (n, b, rb)) in ms {
-            println!("{t}\t{id}\t{meth}\t{n}\t{b}\t{rb}");
+            writeln!(w, "{t}\t{id}\t{meth}\t{n}\t{b}\t{rb}")?;
         }
     }
-    Ok(())
+    Ok(w.flush()?)
 }

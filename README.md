@@ -1,8 +1,8 @@
 # mmst
 
-A minimal SAM/BAM/CRAM toolkit in pure Rust that decodes only the fields you need. It reads CRAM, BAM and SAM, and writes CRAM.
+A minimal Rust SAM/BAM/CRAM toolkit that only decodes the fields needed (for CRAM this is the most performance gain). It reads CRAM, BAM and SAM, and writes CRAM (currently).
 
-CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series you ask for, plus those it cannot skip (series in the shared core bit stream, and series sharing a block with a wanted one, as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed, and for files they are not even read from disk: `mmst flagstat` reads about 4% of a Hi-C CRAM.
+CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series asked for, plus those it cannot skip (series in the shared core bit stream, and series sharing a block with a wanted one, as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed, and for files they are not even read from disk: `mmst flagstat` reads about 4% of a Hi-C CRAM.
 
 Asked for everything, mmst gives the records samtools gives, byte for byte: names, CIGAR, bases rebuilt from the reference, qualities, tags, regenerated MD/NM and template lengths.
 
@@ -25,7 +25,9 @@ cargo install mmst    # the mmst command
 | `mmst contacts FILE.cram [-q 10] [--keep-dup] [--no-chimeric] [--summary]` | Hi-C contacts: `ref1 pos1 ref2 pos2` |
 | `mmst blocks FILE.cram [-c N]` | compression method and bytes per block content ID |
 
-Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `blocks` need CRAM. `-j` sets threads (all cores by default). Mapped reads need the reference (`-T`) for their bases; a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
+Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `blocks` need CRAM. `-j` sets threads (all cores by default). Mapped reads in CRAM need the reference (`-T`) for their bases, and `view` and `fastq` stop with an error without it (unless the file embeds it); a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
+
+`mmst help COMMAND` (or `mmst COMMAND --help`) gives each command's options, output columns and examples; `mmst help performance` explains how to make mmst run fastest (threads in batch jobs, references, compressed output, network file systems).
 
 ## Library
 
