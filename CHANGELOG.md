@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased; name drawn: Perebea)
+## 0.2.0 (Perebea) - 2026-12-01
 
 Full records, every CRAM 3.1 profile, BAM and SAM input, CRAM 3.1 writing,
 `.crai` building, samtools-style summaries, region queries, and reading
