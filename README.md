@@ -4,6 +4,11 @@ A minimal SAM/BAM/CRAM toolkit in pure Rust that decodes only the fields you nee
 
 CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series you ask for, plus those it cannot skip. Those are the series in the shared core bit-stream, and series sharing a block with a wanted one (the same rule as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed. Reading positions and mates from a Hi-C CRAM therefore never touches names or qualities.
 
+```sh
+cargo add mmst        # the library: mmst = "0.1"
+cargo install mmst    # the mmst command
+```
+
 ## Supports
 
 | | |
