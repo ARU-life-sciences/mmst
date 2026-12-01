@@ -74,32 +74,48 @@ fn block(out: &mut Vec<u8>, method: u8, ctype: u8, id: i32, raw: usize, data: &[
     out.extend_from_slice(&crc.sum().to_le_bytes());
 }
 
-/// The smallest of raw, gzip, rANS order 0 / 1 and (from `level` 5) bzip2
-/// for `data`.
+/// One codec's output: (CRAM method, bytes).
+fn run(method: u8, order: u8, data: &[u8], level: u32) -> Vec<u8> {
+    match method {
+        1 => {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level.min(9)));
+            gz.write_all(data).expect("writing to memory");
+            gz.finish().expect("writing to memory")
+        }
+        2 => {
+            let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+            bz.write_all(data).expect("writing to memory");
+            bz.finish().expect("writing to memory")
+        }
+        _ => crate::rans::encode_4x8(data, order),
+    }
+}
+
+/// The smallest of rANS order 0 / 1, gzip and (from `level` 5) bzip2. The
+/// winner depends on the data (binned Illumina qualities favour rANS,
+/// crumble-quantised PacBio qualities bzip2, soft clips gzip), so large
+/// blocks try every codec on a 256 KiB sample, as htslib does, and
+/// compress in full only with the best.
 fn compress(data: &[u8], level: u32) -> (u8, Vec<u8>) {
     if data.len() < 32 {
         return (0, data.to_vec());
     }
+    let mut candidates: Vec<(u8, u8)> = vec![(4, 0), (4, 1), (1, 0)];
+    if level >= 5 && data.len() >= 4096 {
+        candidates.push((2, 0));
+    }
+    const SAMPLE: usize = 256 << 10;
+    if data.len() > 2 * SAMPLE {
+        let sample = &data[..SAMPLE];
+        let &(m, o) = candidates.iter().min_by_key(|&&(m, o)| run(m, o, sample, level).len()).expect("a codec");
+        let out = run(m, o, data, level);
+        return if out.len() < data.len() { (m, out) } else { (0, data.to_vec()) };
+    }
     let mut best = (0u8, data.to_vec());
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level.min(9)));
-    gz.write_all(data).expect("writing to memory");
-    let gz = gz.finish().expect("writing to memory");
-    if gz.len() < best.1.len() {
-        best = (1, gz);
-    }
-    for order in [0u8, 1] {
-        let r = crate::rans::encode_4x8(data, order);
-        if r.len() < best.1.len() {
-            best = (4, r);
-        }
-    }
-    // bzip2 often wins on names and tag strings
-    if data.len() >= 4096 && level >= 5 {
-        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
-        bz.write_all(data).expect("writing to memory");
-        let bz = bz.finish().expect("writing to memory");
-        if bz.len() < best.1.len() {
-            best = (2, bz);
+    for &(m, o) in &candidates {
+        let out = run(m, o, data, level);
+        if out.len() < best.1.len() {
+            best = (m, out);
         }
     }
     best

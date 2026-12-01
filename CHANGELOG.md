@@ -44,7 +44,9 @@ queries, and reading only the bytes a task needs.
   container on any thread; `Writer` writes them in order and returns the
   index. Mapped reads are stored against the reference (with slice MD5s);
   each data series has its own block, compressed with the smallest of
-  rANS 4x8 order 0/1 (new encoder), gzip and bzip2. Records decode exactly
+  rANS 4x8 order 0/1 (new encoder), gzip and bzip2 (large blocks pick
+  the codec on a 256 KiB sample: binned Illumina qualities favour rANS,
+  crumble-quantised PacBio qualities bzip2). Records decode exactly
   as written, tag order included: MD/NM are dropped only when decoders
   regenerate them identically, and `cF` stops decoders adding them to
   reads that had none. `mmst view IN -o OUT.cram -T REF [--write-index]`.
