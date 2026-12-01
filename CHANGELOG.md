@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+Full records, every CRAM 3.1 profile, samtools-style summaries, region
+queries, and reading only the bytes a task needs.
+
+### Decoding
+
+- Whole records, identical to samtools' on ToL Hi-C and PacBio CRAMs and
+  on synthetic edge cases: names (generated as htslib does when the file
+  has none), CIGAR and alignment end, bases (rebuilt from a reference for
+  mapped reads), qualities, read groups, all tags, MD and NM regenerated
+  as htslib does, and template lengths of attached mates.
+- CRAM 3.1's remaining codecs: the name tokeniser (tok3; samtools' default
+  "normal" profile since 1.22), fqzcomp qualities ("small") and the
+  adaptive arithmetic coder ("archive"). All four samtools profiles now
+  decode, lzma aside.
+- `reference`: plain or BGZF FASTA through `.fai`/`.gzi`, gzip or
+  unindexed FASTA loaded into memory, references embedded in the file, or
+  any source implementing `Reference`.
+- `Want` gains `names`, `cigar`, `seq` (mapped reads too), `qual`,
+  `read_group`, `tlen`, `all_tags`, `md_nm` and `Want::all()`. `mate` no
+  longer decodes template lengths; `tlen` does.
+- Reference bases are checked against each slice's stored MD5, as htslib
+  does, so a wrong reference is an error (`Error::Reference`) rather than
+  wrong bases (`Context::skip_md5` turns this off).
+- `Context` carries the header, reference and name prefix;
+  `decode_slice_with`, `decode_slice_into` and the `par::*_with` walkers
+  take it.
+
+### Output and summaries
+
+- `sam::format_record`: SAM lines as samtools prints them.
+- `stats`: `Flagstat`, `Idxstats`, `WindowDepth` (as `samtools bedcov -j`)
+  and `format_fastq` (as `samtools fastq`).
+- `index`: `.crai` reading, `Region` parsing and `query` for records
+  overlapping a region.
+- `bgzf`: BGZF compression (independent gzip blocks, indexable by htslib).
+- `mmst fastq -o OUT`, or `-1 R1 -2 R2 [-0 OTHER]` split by read 1 and 2;
+  outputs ending `.gz`/`.bgz` are BGZF-compressed on the worker threads
+  (`-l`, default 3). On a 3.7 GB raw Hi-C CRAM with 16 threads, paired
+  `.fq.gz` output took 27 s (samtools fastq: 78 s), files 2% smaller.
+- Command line: `view` now prints SAM (`-h`, `-H`, regions through the
+  index, `-T` reference); new `flagstat`, `idxstats`, `depth` and `fastq`.
+
+### Speed
+
+- `Reader::next_container_for` leaves out the blocks a `Want` does not
+  read: they are neither kept nor decompressed, and gaps of 1 MiB or more
+  are skipped with a seek (`Reader::min_skip`; shorter ones are read
+  through, which on uncached Lustre was five times faster than seeking).
+- `for_each_container_with` hands containers to whichever thread is free
+  and restores file order before the sink (a reorder window instead of
+  batch barriers); its `batch` argument is now the window.
+- Whole reference sequences are cached (`Reference::sequence`) for slices
+  whose reads lie on several sequences; samtools writes many such slices
+  even when all their reads are on one, and loading the sequence for each
+  made PacBio SAM output 8x slower than samtools.
+- Series resolved once per slice; values read straight from their blocks.
+- Reference bases copied a line at a time; whole chromosomes inflated
+  from BGZF on several threads; container data read without zero-filling.
+  SAM output 15-30% faster than before these changes.
+- `Records` reuses decoded records and their buffers; the walkers pass
+  `&[Record]`.
+- Tags kept in one buffer per record in BAM's layout (`Record::aux`,
+  `Record::tags()`, `tag_int`, `tag_str`), replacing `Record::tags` as a
+  vector.
+
+### Breaking changes
+
+- `Record::tags` is now a method; `Record::tlen` is `i64`.
+- `Error` has a new `Reference` variant.
+- Walker closures receive `&[Record]` instead of `Vec<Record>`.
+
 ## 0.1.0 (Sphinctacanthus) - 2026-12-01
 
 First release.

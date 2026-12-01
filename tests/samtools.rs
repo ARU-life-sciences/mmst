@@ -1,0 +1,179 @@
+//! mmst against samtools: synthetic reads (tests/data/make.py) written by
+//! samtools as CRAM 3.0 and the three CRAM 3.1 profiles, with samtools'
+//! own outputs as the expected results.
+
+use mmst::cram::{Context, Want, decode_slice_with};
+use mmst::{Fasta, Record, SamHeader};
+use std::path::PathBuf;
+
+fn data(f: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(f)
+}
+
+fn expected(f: &str) -> String {
+    std::fs::read_to_string(data(f)).expect("expected output")
+}
+
+/// Every record of a CRAM, decoded with `want` and the test reference.
+fn records(cram: &str, want: &Want) -> (SamHeader, Vec<Record>) {
+    let fasta = Fasta::open(data("ref.fa")).expect("reference");
+    let mut r = mmst::open_cram(data(cram)).expect("open");
+    let header = r.header.clone();
+    let ctx = Context { header: Some(&header), reference: Some(&fasta), name_prefix: cram, ..Default::default() };
+    let mut out = Vec::new();
+    while let Some(c) = r.next_container().expect("container") {
+        if c.n_records <= 0 {
+            continue;
+        }
+        let (ch, slices) = c.parse().expect("parse");
+        for s in &slices {
+            out.extend(decode_slice_with(&ch, s, want, &ctx).expect("decode"));
+        }
+    }
+    (header, out)
+}
+
+fn sam_lines(h: &SamHeader, recs: &[Record]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in recs {
+        mmst::sam::format_record(&mut out, r, h);
+    }
+    String::from_utf8(out).expect("utf8").lines().map(String::from).collect()
+}
+
+fn expected_records(f: &str) -> Vec<String> {
+    expected(f).lines().filter(|l| !l.starts_with('@')).map(String::from).collect()
+}
+
+fn same(got: &[String], want: &[String], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: record count");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(g, w, "{what}: record {i}");
+    }
+}
+
+#[test]
+fn sam_matches_samtools_all_profiles() {
+    let want = expected_records("expected.sam");
+    for cram in ["v30.cram", "v31_normal.cram", "v31_small.cram", "v31_archive.cram"] {
+        let (h, recs) = records(cram, &Want::all());
+        same(&sam_lines(&h, &recs), &want, cram);
+    }
+}
+
+#[test]
+fn header_matches_samtools() {
+    let (h, _) = records("v30.cram", &Want::default());
+    let want: String = expected("expected.sam").lines().filter(|l| l.starts_with('@')).map(|l| format!("{l}\n")).collect();
+    assert_eq!(h.text, want);
+}
+
+#[test]
+fn flagstat_and_idxstats_match_samtools() {
+    let (h, recs) = records("v30.cram", &mmst::stats::Flagstat::want());
+    let mut f = mmst::stats::Flagstat::default();
+    recs.iter().for_each(|r| f.add(r));
+    let mut out = Vec::new();
+    f.write(&mut out).expect("write");
+    assert_eq!(String::from_utf8(out).expect("utf8"), expected("expected.flagstat"));
+
+    let (_, recs) = records("v31_archive.cram", &mmst::stats::Idxstats::want());
+    let mut s = mmst::stats::Idxstats::new(h.refs.len());
+    recs.iter().for_each(|r| s.add(r));
+    let mut out = Vec::new();
+    s.write(&mut out, &h).expect("write");
+    assert_eq!(String::from_utf8(out).expect("utf8"), expected("expected.idxstats"));
+}
+
+#[test]
+fn fastq_matches_samtools() {
+    for cram in ["v30.cram", "v31_small.cram"] {
+        let (_, recs) = records(cram, &mmst::stats::fastq_want());
+        let mut out = Vec::new();
+        for r in recs.iter().filter(|r| r.flag & 0x900 == 0) {
+            mmst::stats::format_fastq(&mut out, r, true);
+        }
+        assert_eq!(String::from_utf8(out).expect("utf8"), expected("expected.fq"), "{cram}");
+    }
+}
+
+#[test]
+fn depth_matches_samtools_bedcov() {
+    let (h, recs) = records("v30.cram", &mmst::stats::WindowDepth::want());
+    let d = mmst::stats::WindowDepth::new(&h, 3000);
+    for r in recs.iter().filter(|r| r.flag & 0x704 == 0) {
+        d.add(r);
+    }
+    let mut out = Vec::new();
+    d.write_bed(&mut out, &h).expect("write");
+    let got: Vec<(String, u64)> = String::from_utf8(out)
+        .expect("utf8")
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (f[0].to_string(), f[3].parse().expect("sum"))
+        })
+        .collect();
+    // windows.bed: chrA 0-3000, chrA 3000-6000, chrB 0-4000 (two windows here)
+    let want: Vec<u64> = expected("expected.bedcov").lines().map(|l| l.split('\t').nth(3).expect("sum").parse().expect("sum")).collect();
+    assert_eq!(got[0].1, want[0]);
+    assert_eq!(got[1].1, want[1]);
+    assert_eq!(got[2].1 + got[3].1, want[2]);
+}
+
+#[test]
+fn region_query_matches_samtools() {
+    let fasta = Fasta::open(data("ref.fa")).expect("reference");
+    let mut r = mmst::open_cram(data("v30.cram")).expect("open");
+    let header = r.header.clone();
+    let ctx = Context { header: Some(&header), reference: Some(&fasta), name_prefix: "", ..Default::default() };
+    let crai = mmst::index::Crai::read(data("v30.cram.crai")).expect("crai");
+    let region = mmst::index::Region::parse("chrA:2000-2600", &header).expect("region");
+    let mut got = Vec::new();
+    mmst::index::query(&mut r, &crai, &region, &Want::all(), &ctx, |recs| {
+        got.extend(sam_lines(&header, &recs));
+        true
+    })
+    .expect("query");
+    same(&got, &expected_records("expected.region.sam"), "region");
+}
+
+#[test]
+fn selective_decoding_agrees_with_full() {
+    // fields decoded alone must equal the same fields decoded with everything
+    let (_, all) = records("v31_normal.cram", &Want::all());
+    let (_, few) = records("v31_normal.cram", &Want { mapq: true, cigar: true, ..Default::default() });
+    for (a, b) in all.iter().zip(&few) {
+        assert_eq!((a.flag & !0x29, a.ref_id, a.pos, a.mapq, &a.cigar, a.end), (b.flag & !0x29, b.ref_id, b.pos, b.mapq, &b.cigar, b.end));
+    }
+}
+
+#[test]
+fn wrong_reference_is_an_error() {
+    // one base changed: the slices' MD5s no longer match
+    let mut seqs = mmst::reference::InMemory::default();
+    let text = std::fs::read_to_string(data("ref.fa")).expect("ref");
+    let mut name = String::new();
+    let mut seq = Vec::new();
+    for line in text.lines().chain([">end"]) {
+        if let Some(h) = line.strip_prefix('>') {
+            if !name.is_empty() {
+                seqs.insert(name.clone(), std::mem::take(&mut seq));
+            }
+            name = h.split_whitespace().next().unwrap_or("").to_string();
+        } else {
+            seq.extend_from_slice(line.as_bytes());
+        }
+    }
+    let good = seqs.clone();
+    let s = std::sync::Arc::make_mut(seqs.0.get_mut("chrA").expect("chrA"));
+    s[1000] = if s[1000] == b'A' { b'C' } else { b'A' };
+    let mut r = mmst::open_cram(data("v30.cram")).expect("open");
+    let header = r.header.clone();
+    let c = r.next_container().expect("read").expect("container");
+    let (ch, slices) = c.parse().expect("parse");
+    let ctx = |reference| Context { header: Some(&header), reference: Some(reference), ..Default::default() };
+    assert!(decode_slice_with(&ch, &slices[0], &Want::all(), &ctx(&good)).is_ok());
+    let err = decode_slice_with(&ch, &slices[0], &Want::all(), &ctx(&seqs)).expect_err("wrong reference");
+    assert!(err.to_string().contains("MD5"), "{err}");
+}

@@ -188,28 +188,126 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Where a series' values come from in one slice, resolved once so that
+/// each value is a direct read (see [`Streams::resolve`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Src<'e> {
+    /// Nothing stored: every value is 0.
+    Null,
+    /// Every value is this (a single-symbol Huffman code, or Beta with no bits).
+    Const(i32),
+    /// ITF8 values or bytes in the external block at this slot (decompressed).
+    Ext(usize),
+    /// Anything else, decoded through the encoding.
+    Other(&'e Encoding),
+}
+
 /// The streams of one slice: the core bit stream and external blocks
 /// (decompressed on first use).
 pub struct Streams<'a> {
     /// The core bit stream.
     pub core: BitReader<'a>,
     ext: Vec<(i32, crate::block::RawBlock<'a>, Option<Vec<u8>>, usize)>,
+    /// slot + 1 of content IDs below 64 (0: look further)
+    small: [u8; 64],
 }
 
 impl<'a> Streams<'a> {
     /// Streams over a slice's core and external blocks.
     pub fn new(core: &'a [u8], ext: Vec<crate::block::RawBlock<'a>>) -> Self {
-        Self { core: BitReader::new(core), ext: ext.into_iter().map(|b| (b.content_id, b, None, 0)).collect() }
+        let ext: Vec<_> = ext.into_iter().map(|b| (b.content_id, b, None, 0)).collect();
+        let mut small = [0u8; 64];
+        for (i, e) in ext.iter().enumerate().rev() {
+            if (0..64).contains(&e.0) && i < 255 {
+                small[e.0 as usize] = i as u8 + 1;
+            }
+        }
+        Self { core: BitReader::new(core), ext, small }
     }
 
+    #[inline]
     fn ext(&mut self, id: i32) -> Result<(&[u8], &mut usize)> {
-        let Some(e) = self.ext.iter_mut().find(|e| e.0 == id) else {
+        let slot = match usize::try_from(id).ok().and_then(|i| self.small.get(i)) {
+            Some(&k) if k > 0 => Some(k as usize - 1),
+            _ => self.ext.iter().position(|e| e.0 == id),
+        };
+        let Some(e) = slot.map(|k| &mut self.ext[k]) else {
             return fmt_err(format!("external block {id} missing from slice"));
         };
         if e.2.is_none() {
             e.2 = Some(e.1.decode()?);
         }
         Ok((e.2.as_deref().expect("decoded"), &mut e.3))
+    }
+
+    /// Resolves an encoding to a direct source, decompressing its external
+    /// block now if the slice has it.
+    pub fn resolve<'e>(&mut self, enc: &'e Encoding) -> Result<Src<'e>> {
+        Ok(match enc {
+            Encoding::Null => Src::Null,
+            Encoding::External(id) => match self.slot(*id) {
+                Some(k) => {
+                    self.ext(*id)?;
+                    Src::Ext(k)
+                }
+                None => Src::Other(enc),
+            },
+            Encoding::Huffman(h) if h.single.is_some() => Src::Const(h.single.expect("single")),
+            Encoding::Beta { offset, nbits: 0 } => Src::Const(-offset),
+            e => Src::Other(e),
+        })
+    }
+
+    #[inline]
+    fn slot(&self, id: i32) -> Option<usize> {
+        match usize::try_from(id).ok().and_then(|i| self.small.get(i)) {
+            Some(&k) if k > 0 => Some(k as usize - 1),
+            _ => self.ext.iter().position(|e| e.0 == id),
+        }
+    }
+
+    /// An integer value from a resolved source.
+    #[inline]
+    pub fn int_src(&mut self, s: &Src) -> Result<i32> {
+        match *s {
+            Src::Ext(k) => {
+                let e = &mut self.ext[k];
+                let buf = e.2.as_deref().unwrap_or(&[]);
+                match buf.get(e.3) {
+                    Some(&b) if b < 0x80 => {
+                        e.3 += 1;
+                        Ok(b as i32)
+                    }
+                    _ => {
+                        let mut c = Cursor { buf, pos: e.3 };
+                        let v = c.itf8()?;
+                        e.3 = c.pos;
+                        Ok(v)
+                    }
+                }
+            }
+            Src::Const(v) => Ok(v),
+            Src::Null => Ok(0),
+            Src::Other(enc) => self.int(enc),
+        }
+    }
+
+    /// A byte value from a resolved source.
+    #[inline]
+    pub fn byte_src(&mut self, s: &Src) -> Result<u8> {
+        match *s {
+            Src::Ext(k) => {
+                let e = &mut self.ext[k];
+                let Some(&b) = e.2.as_deref().and_then(|b| b.get(e.3)) else {
+                    return fmt_err("external block exhausted");
+                };
+                e.3 += 1;
+                Ok(b)
+            }
+            Src::Const(v) => Ok(v as u8),
+            Src::Null => Ok(0),
+            Src::Other(enc) => self.byte(enc),
+        }
     }
 
     /// An integer value.

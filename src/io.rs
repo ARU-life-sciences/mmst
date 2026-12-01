@@ -136,6 +136,22 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Appends `v` as ITF8.
+pub fn put_itf8(out: &mut Vec<u8>, v: i32) {
+    let v = v as u32;
+    if v < 0x80 {
+        out.push(v as u8);
+    } else if v < 0x4000 {
+        out.extend_from_slice(&[0x80 | (v >> 8) as u8, v as u8]);
+    } else if v < 0x20_0000 {
+        out.extend_from_slice(&[0xC0 | (v >> 16) as u8, (v >> 8) as u8, v as u8]);
+    } else if v < 0x1000_0000 {
+        out.extend_from_slice(&[0xE0 | (v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8]);
+    } else {
+        out.extend_from_slice(&[0xF0 | (v >> 28) as u8, (v >> 20) as u8, (v >> 12) as u8, (v >> 4) as u8, (v & 0xF) as u8]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +176,9 @@ mod tests {
         for v in [0, 1, 127, 128, 16383, 16384, 2_097_151, 2_097_152, 268_435_455, 268_435_456, i32::MAX, -1, -2, i32::MIN] {
             let b = enc_itf8(v);
             assert_eq!(Cursor::new(&b).itf8().unwrap(), v, "{v}");
+            let mut p = Vec::new();
+            put_itf8(&mut p, v);
+            assert_eq!(p, b, "{v}");
         }
     }
 

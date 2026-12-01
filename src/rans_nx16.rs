@@ -19,7 +19,7 @@ const RLE: u8 = 0x40;
 const PACK: u8 = 0x80;
 
 /// Big-endian 7-bits-per-byte integer, high bit = more bytes follow.
-fn uint7(c: &mut Cursor) -> Result<u32> {
+pub(crate) fn uint7(c: &mut Cursor) -> Result<u32> {
     let mut n = 0u32;
     for _ in 0..5 {
         let b = c.u8()? as u32;
@@ -318,7 +318,7 @@ fn unrle(src: &[u8], ctx: &[u8], full: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn unpack(src: &[u8], map: &[u8], full: usize) -> Result<Vec<u8>> {
+pub(crate) fn unpack(src: &[u8], map: &[u8], full: usize) -> Result<Vec<u8>> {
     let per_byte = match map.len() {
         1 => return Ok(vec![map[0]; full]),
         2 => 8,

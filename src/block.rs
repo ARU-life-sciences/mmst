@@ -18,7 +18,8 @@ pub const CORE: u8 = 5;
 /// A block as stored: header fields and its (still compressed) bytes.
 #[derive(Clone, Debug)]
 pub struct RawBlock<'a> {
-    /// Compression method (0 raw, 1 gzip, 2 bzip2, 4 rANS 4x8, 5 rANS Nx16, ...).
+    /// Compression method (0 raw, 1 gzip, 2 bzip2, 3 lzma, 4 rANS 4x8,
+    /// 5 rANS Nx16, 6 arith, 7 fqzcomp, 8 tok3).
     pub method: u8,
     /// Content type ([`FILE_HEADER`], [`EXTERNAL`], ...).
     pub content_type: u8,
@@ -80,6 +81,9 @@ impl RawBlock<'_> {
             }
             4 => crate::rans::decode_4x8(self.data)?,
             5 => crate::rans_nx16::decode_nx16(self.data, self.raw_size)?,
+            6 => crate::arith::decode(self.data, self.raw_size)?,
+            7 => crate::fqzcomp::decode(self.data)?,
+            8 => crate::tok3::decode(self.data)?,
             m => {
                 return Err(Error::Unsupported(format!(
                     "block compression {} (method {m}) in block {}",

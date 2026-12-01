@@ -2,68 +2,112 @@
 
 A minimal SAM/BAM/CRAM toolkit in pure Rust that decodes only the fields you need.
 
-CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series you ask for, plus those it cannot skip. Those are the series in the shared core bit-stream, and series sharing a block with a wanted one (the same rule as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed. Reading positions and mates from a Hi-C CRAM therefore never touches names or qualities.
+CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series you ask for, plus those it cannot skip (series in the shared core bit stream, and series sharing a block with a wanted one, as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed, and for files they are not even read from disk: `mmst flagstat` reads about 4% of a Hi-C CRAM.
+
+Asked for everything, mmst gives the records samtools gives, byte for byte: names, CIGAR, bases rebuilt from the reference, qualities, tags, regenerated MD/NM and template lengths.
 
 ```sh
-cargo add mmst        # the library: mmst = "0.1"
+cargo add mmst        # the library
 cargo install mmst    # the mmst command
 ```
 
-## Supports
+## Command line
 
-| | |
+| Command | Output, as samtools gives it |
 |---|---|
-| Formats | CRAM 3.0 and 3.1 |
-| Encodings | all CRAM 3.0 encodings |
-| Block codecs | raw, gzip, bzip2, rANS 4x8 (order 0/1), rANS Nx16 (all flag combinations) |
-| Fields | flags, reference, position, MAPQ, mate fields (detached and attached mates), tags by name, bases of unmapped reads |
+| `mmst view FILE.cram [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai` |
+| `mmst flagstat FILE.cram` | `samtools flagstat` |
+| `mmst idxstats FILE.cram` | `samtools idxstats` |
+| `mmst depth FILE.cram [-w 10000] [-Q MAPQ] [-F 0x704]` | aligned bases and mean depth per window (BED; sums as `samtools bedcov -j`) |
+| `mmst fastq FILE.cram [-T REF.fa] [-o OUT \| -1 R1 -2 R2 [-0 OTHER]] [-l 3] [-n\|-N] [-F 0x900]` | `samtools fastq`: reverse-strand reads reverse-complemented, `/1` `/2` unless `-n` (or with `-1`/`-2` unless `-N`); `.gz`/`.bgz` outputs BGZF-compressed on all threads |
+| `mmst contacts FILE.cram [-q 10] [--keep-dup] [--no-chimeric] [--summary]` | Hi-C contacts: `ref1 pos1 ref2 pos2` |
+| `mmst blocks FILE.cram [-c N]` | compression method and bytes per block content ID |
 
-Backends are pure Rust: zlib-rs and libbz2-rs-sys.
-
-Not yet supported:
-- the CRAM 3.1 arithmetic coder (samtools' "archive" profile), lzma, tok3 and fqzcomp. Their blocks are only an error if a wanted series is in them, and names and qualities are skipped anyway;
-- reconstructing the bases of mapped reads, which needs the reference;
-- BAM.
+`-j` sets threads (all cores by default). Mapped reads need the reference (`-T`) for their bases; a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
 
 ## Library
+
+Decode the fields you need:
 
 ```rust,no_run
 use mmst::{Want, cram::decode_slice};
 
 let mut r = mmst::open_cram("sample.cram")?;
 let want = Want { mapq: true, mate: true, tags: vec![*b"SA"], ..Default::default() };
-while let Some(c) = r.next_container()? {
+// reads only the blocks `want` needs
+while let Some(c) = r.next_container_for(&want)? {
     let (ch, slices) = c.parse()?;
     for s in &slices {
         for rec in decode_slice(&ch, s, &want)? {
             let chrom = r.header.refs.get(rec.ref_id.max(0) as usize).map(|x| x.0.as_str());
-            println!("{chrom:?} {} {} {:?}", rec.pos, rec.mapq, rec.tag(b"SA"));
+            println!("{chrom:?} {} {} {:?}", rec.pos, rec.mapq, rec.tag_str(b"SA"));
         }
     }
 }
 # Ok::<(), mmst::Error>(())
 ```
 
-For speed, `par::for_each_container` decodes and processes containers on rayon's pool, with a reader thread ahead, and returns results in file order. `par::for_each_container_unordered` drops the ordering and the batch barriers, for when order does not matter. `hic::contacts` streams Hi-C contacts:
-- **paired files:** read pairs (primary, mapped, counted once from read 1), filtered on duplicates and MAPQ (including the mate's `MQ:i`);
-- **read-1-only files:** chimeric `SA:Z` alignments.
+Everything, in parallel, as SAM. Mapped reads need the reference:
 
-## Command line
+```rust,no_run
+use mmst::{Context, Fasta, Want};
 
-```sh
-mmst view FILE.cram [-n N]        # flag, ref, pos, mapq, mate ref, mate pos, tlen, SA, MQ (TSV)
-mmst contacts FILE.cram [-q 10] [-j 16] [--keep-dup] [--no-chimeric] [--summary]
-mmst blocks FILE.cram [-c N]      # compression method and bytes per block content id
+let mut r = mmst::open_cram("aln.cram")?;
+let header = r.header.clone();
+let fasta = Fasta::open("ref.fa.gz")?;
+let ctx = Context { header: Some(&header), reference: Some(&fasta), name_prefix: "aln.cram", ..Default::default() };
+mmst::par::for_each_container_with(&mut r, 16, &Want::all(), &ctx, |_, recs| {
+    let mut sam = Vec::new();
+    recs.iter().for_each(|rec| mmst::sam::format_record(&mut sam, rec, &header));
+    Ok(sam)
+}, |sam| { print!("{}", String::from_utf8_lossy(&sam)); true })?;
+# Ok::<(), mmst::Error>(())
 ```
 
-## Validation and speed
+The library also provides:
+- **`par`:** walkers that decode containers on rayon's pool with a reader thread ahead, in file order or in any order.
+- **`index`:** `.crai` region queries.
+- **`stats`:** flagstat, idxstats, window depth and FASTQ.
+- **`bgzf`:** BGZF compression in independent blocks, for compressing output on many threads.
+- **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files.
+- **`Records`:** reusable storage, so decoding reuses buffers instead of allocating.
 
-**Agreement with samtools:** `view` output matches `samtools view` on Tree of Life Hi-C CRAMs from every pipeline generation (Arima; read-1-only readmapping; 2026 interleaved with attached mates).
-- Flag, reference, position, MAPQ, mate fields, `SA:Z` and `MQ:i` all agree on 1.59M records.
-- Template length also agrees, except for attached mates: CRAM does not store it for them, and mmst does not compute it.
-- CRAM 3.1 files written by samtools in the normal and small profiles decode identically to samtools.
-- rANS Nx16 passes noodles' test vectors.
+## Supports
 
-**Speed:** `mmst contacts` reads the 13 GB *Arabidopsis* Hi-C CRAM (459M records) in 16 s on 16 threads, using under 200 MB.
+| | |
+|---|---|
+| Formats | CRAM 3.0 and 3.1: every samtools profile (fast, normal, small, archive) |
+| Block codecs | raw, gzip, bzip2, rANS 4x8, rANS Nx16, arith, fqzcomp, tok3 (not lzma) |
+| Encodings | all CRAM 3.0 encodings |
+| Fields | everything in SAM, plus MD/NM regenerated as htslib does |
+| References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
+
+Backends are pure Rust: zlib-rs and libbz2-rs-sys. Not yet supported: BAM and SAM input, and writing CRAM.
+
+## Validation
+
+**Byte-identical to samtools 1.20** (`view`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries):
+- **Test suite:** synthetic reads (`tests/data/make.py`) covering every CIGAR operation, reference Ns, attached and detached mates, unmapped, secondary and supplementary records, and every tag type. They are written as CRAM 3.0 and as CRAM 3.1 in the normal, small and archive profiles.
+- **ToL Hi-C CRAMs:** 1.59M records from four pipeline generations, and a crumble-processed file.
+- **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.
+- **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
+- **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs.
+
+## Speed
+
+Whole Tree of Life CRAMs on a farm node with nothing cached, 4 threads for each tool (samtools 1.20):
+
+| | mmst | samtools |
+|---|---|---|
+| `flagstat`, Hi-C CRAM (10 GB) | 16 s | 54 s |
+| `idxstats`, Hi-C CRAM | 10 s | 50 s |
+| `flagstat`, PacBio CRAM (3.9 GB) | 3.4 s, 14 MB memory | 11 s, 556 MB |
+| `idxstats`, PacBio CRAM | 1.6 s | 11 s |
+| `fastq`, raw Hi-C CRAM (34 GB), to a pipe | 643 s | 1164 s |
+| `fastq -1 R1.fq.gz -2 R2.fq.gz`, raw Hi-C CRAM (3.7 GB), 16 threads | 27 s, 2.78 GB per file | 78 s, 2.83 GB |
+| `view` to SAM, PacBio CRAM (8.8M reads) | 461 s | 488 s |
+| `depth`, PacBio CRAM, 100 kb windows | 14 s | |
+
+On 18 other Hi-C CRAMs read cold, `flagstat` ran at a median 750 MB/s against samtools' 185 MB/s. The two SAM and FASTQ runs were piped through `md5sum`, which probably limits both tools. Single-threaded `view` of 400,000 Hi-C records takes 0.55 s, against samtools' 1.07 s.
 
 License: MIT.

@@ -9,6 +9,8 @@ pub enum Error {
     Format(String),
     /// valid input this crate does not decode (yet)
     Unsupported(String),
+    /// the reference is missing a sequence or does not match the file
+    Reference(String),
 }
 
 impl fmt::Display for Error {
@@ -17,6 +19,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Format(s) => write!(f, "malformed CRAM: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::Reference(s) => write!(f, "reference: {s}"),
         }
     }
 }

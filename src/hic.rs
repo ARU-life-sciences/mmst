@@ -8,7 +8,7 @@
 //! from 2022 to mid-2025 hold read 1 only (bwa-mem2 `-p` with two FASTQs),
 //! so there chimeric reads are the only contacts.
 
-use crate::cram::{Container, Reader, Record, Want, decode_slice};
+use crate::cram::{Container, Reader, Record, Want};
 use crate::error::Result;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -119,14 +119,28 @@ fn container_contacts(
         return Ok((out, st));
     }
     let (ch, slices) = c.parse()?;
-    let want = Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"], ..Default::default() };
-    for s in &slices {
-        for r in decode_slice(&ch, s, &want)? {
-            st.records += 1;
-            one(&r, o, names, &mut st, &mut out);
-        }
+    let want = contact_want();
+    thread_local! {
+        static BUF: std::cell::RefCell<crate::cram::Records> = std::cell::RefCell::new(crate::cram::Records::new());
     }
+    BUF.with(|b| -> Result<()> {
+        let mut b = b.borrow_mut();
+        for s in &slices {
+            b.clear();
+            crate::cram::decode_slice_into(&ch, s, &want, &crate::cram::Context::default(), &mut b)?;
+            for r in b.iter() {
+                st.records += 1;
+                one(r, o, names, &mut st, &mut out);
+            }
+        }
+        Ok(())
+    })?;
     Ok((out, st))
+}
+
+/// The fields contacts read: flags, MAPQ, mates and the SA and MQ tags.
+fn contact_want() -> Want {
+    Want { mapq: true, mate: true, tags: vec![*b"SA", *b"MQ"], ..Default::default() }
 }
 
 fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut ContactStats, out: &mut Vec<Contact>) {
@@ -147,8 +161,7 @@ fn one(r: &Record, o: &ContactOptions, names: &HashMap<String, u32>, st: &mut Co
         if r.flag & 0x8 != 0 || r.flag & 0x40 == 0 || r.mate_ref < 0 {
             return;
         }
-        if let Some(t) = r.tags.iter().find(|t| &t.0 == b"MQ")
-            && tag_int(t.1, &t.2).is_some_and(|q| q < o.min_mapq as i64)
+        if r.tag_int(b"MQ").is_some_and(|q| q < o.min_mapq as i64)
         {
             return;
         }
@@ -187,7 +200,7 @@ pub fn contacts<R: Read + Send>(
                 let mut batch = Vec::with_capacity(bsz);
                 let mut end = false;
                 while batch.len() < bsz {
-                    match reader.next_container() {
+                    match reader.next_container_for(&contact_want()) {
                         Ok(Some(c)) => batch.push(c),
                         Ok(None) => {
                             end = true;

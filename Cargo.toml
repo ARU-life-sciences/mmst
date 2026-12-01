@@ -1,6 +1,6 @@
 [package]
 name = "mmst"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
@@ -16,6 +16,7 @@ categories = ["science", "parser-implementations"]
 # pure-Rust backends: libbz2-rs-sys and zlib-rs
 bzip2 = "0.6"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+md-5 = "0.10"
 rayon = "1.10"
 
 [profile.release]

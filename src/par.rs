@@ -2,7 +2,27 @@
 //! of containers ahead, containers are decoded and processed on rayon's
 //! pool, and results come back in file order.
 
-use crate::cram::{Container, Reader, Record, Want, decode_slice};
+use crate::cram::{Container, Context, Reader, Record, Records, Want, decode_slice_into};
+use std::cell::RefCell;
+
+thread_local! {
+    static BUF: RefCell<Records> = RefCell::new(Records::new());
+}
+
+/// Decodes a container into this thread's record buffer and runs `per` on it.
+fn with_records<T>(c: &Container, want: &Want, ctx: &Context, per: impl FnOnce(&[Record]) -> Result<T>) -> Result<T> {
+    BUF.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        if c.n_records > 0 {
+            let (ch, slices) = c.parse()?;
+            for s in &slices {
+                decode_slice_into(&ch, s, want, ctx, &mut b)?;
+            }
+        }
+        per(&b)
+    })
+}
 use crate::error::Result;
 use rayon::prelude::*;
 use std::io::Read;
@@ -16,7 +36,24 @@ pub fn for_each_container_unordered<R, T, F, S>(reader: &mut Reader<R>, want: &W
 where
     R: Read + Send,
     T: Send,
-    F: Fn(&Container, Vec<Record>) -> Result<T> + Sync,
+    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    S: Fn(T) -> bool + Sync,
+{
+    for_each_container_unordered_with(reader, want, &Context::default(), per, sink)
+}
+
+/// [`for_each_container_unordered`] with a header and reference for decoding.
+pub fn for_each_container_unordered_with<R, T, F, S>(
+    reader: &mut Reader<R>,
+    want: &Want,
+    ctx: &Context,
+    per: F,
+    sink: S,
+) -> Result<()>
+where
+    R: Read + Send,
+    T: Send,
+    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
     S: Fn(T) -> bool + Sync,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +64,7 @@ where
         let stop_r = &stop;
         sc.spawn(move || {
             while !stop_r.load(Ordering::Relaxed) {
-                match reader.next_container() {
+                match reader.next_container_for(want) {
                     Ok(Some(c)) => {
                         if tx.send(Ok(c)).is_err() {
                             return;
@@ -46,14 +83,8 @@ where
                 return Ok(());
             }
             let c = msg?;
-            let mut recs = Vec::new();
-            if c.n_records > 0 {
-                let (ch, slices) = c.parse()?;
-                for s in &slices {
-                    recs.extend(decode_slice(&ch, s, want)?);
-                }
-            }
-            if !sink(per(&c, recs)?) {
+            let t = with_records(&c, want, ctx, |recs| per(&c, recs))?;
+            if !sink(t) {
                 stop.store(true, Ordering::Relaxed);
             }
             Ok(())
@@ -71,61 +102,82 @@ pub fn for_each_container<R, T, F, S>(
     batch: usize,
     want: &Want,
     per: F,
+    sink: S,
+) -> Result<()>
+where
+    R: Read + Send,
+    T: Send,
+    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    S: FnMut(T) -> bool,
+{
+    for_each_container_with(reader, batch, want, &Context::default(), per, sink)
+}
+
+/// [`for_each_container`] with a header and reference for decoding.
+///
+/// Containers go to whichever thread is free, and results are put back in
+/// file order before `sink` sees them, so no thread waits for the slowest
+/// container of a batch. At most `window` containers (at least two) are in
+/// flight between reading and `sink`, which bounds memory.
+pub fn for_each_container_with<R, T, F, S>(
+    reader: &mut Reader<R>,
+    window: usize,
+    want: &Want,
+    ctx: &Context,
+    per: F,
     mut sink: S,
 ) -> Result<()>
 where
     R: Read + Send,
     T: Send,
-    F: Fn(&Container, Vec<Record>) -> Result<T> + Sync,
+    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
     S: FnMut(T) -> bool,
 {
-    let bsz = batch.max(1);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<Container>>>(2);
-    std::thread::scope(|sc| {
+    use std::sync::mpsc::{channel, sync_channel};
+    let window = window.max(2);
+    // a permit per container in flight; `sink` hands each back
+    let (permit_tx, permit_rx) = sync_channel::<()>(window);
+    for _ in 0..window {
+        permit_tx.send(()).expect("permits");
+    }
+    let (work_tx, work_rx) = sync_channel::<(usize, Result<Container>)>(window);
+    let (done_tx, done_rx) = channel::<(usize, Result<T>)>();
+    let per = &per;
+    // `move`: returning early drops the permit sender, which stops the reader
+    std::thread::scope(move |sc| {
         sc.spawn(move || {
-            loop {
-                let mut b = Vec::with_capacity(bsz);
-                let mut end = false;
-                while b.len() < bsz {
-                    match reader.next_container() {
-                        Ok(Some(c)) => b.push(c),
-                        Ok(None) => {
-                            end = true;
-                            break;
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            return;
-                        }
-                    }
-                }
-                if !b.is_empty() && tx.send(Ok(b)).is_err() {
+            for i in 0.. {
+                if permit_rx.recv().is_err() {
                     return;
                 }
-                if end {
+                let msg = match reader.next_container_for(want) {
+                    Ok(Some(c)) => Ok(c),
+                    Ok(None) => return,
+                    Err(e) => Err(e),
+                };
+                let stop = msg.is_err();
+                if work_tx.send((i, msg)).is_err() || stop {
                     return;
                 }
             }
         });
-        for msg in rx {
-            let b = msg?;
-            let res: Vec<Result<T>> = b
-                .par_iter()
-                .map(|c| {
-                    let mut recs = Vec::new();
-                    if c.n_records > 0 {
-                        let (ch, slices) = c.parse()?;
-                        for s in &slices {
-                            recs.extend(decode_slice(&ch, s, want)?);
-                        }
-                    }
-                    per(c, recs)
-                })
-                .collect();
-            for r in res {
+        sc.spawn(move || {
+            work_rx.into_iter().par_bridge().for_each_with(done_tx, |tx, (i, c)| {
+                let r = c.and_then(|c| with_records(&c, want, ctx, |recs| per(&c, recs)));
+                let _ = tx.send((i, r));
+            });
+        });
+        let mut next = 0usize;
+        let mut pending = std::collections::BTreeMap::new();
+        for (i, r) in done_rx {
+            pending.insert(i, r);
+            while let Some(r) = pending.remove(&next) {
+                next += 1;
                 if !sink(r?) {
                     return Ok(());
                 }
+                // the reader may have finished; a closed channel is fine
+                let _ = permit_tx.send(());
             }
         }
         Ok(())
