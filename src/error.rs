@@ -1,7 +1,9 @@
 use std::fmt;
 
+/// Errors from reading CRAM.
 #[derive(Debug)]
 pub enum Error {
+    /// I/O error.
     Io(std::io::Error),
     /// malformed input
     Format(String),
@@ -34,6 +36,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Result with [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn fmt_err<T>(msg: impl Into<String>) -> Result<T> {

@@ -14,18 +14,25 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Read;
 
+/// A Hi-C contact between two loci, as reference IDs and 1-based positions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Contact {
+    /// Reference ID of one end.
     pub r1: u32,
     /// 1-based leftmost positions
     pub p1: u32,
+    /// Reference ID of the other end.
     pub r2: u32,
+    /// Position of the other end (1-based).
     pub p2: u32,
 }
 
+/// Which records give contacts.
 #[derive(Clone, Debug)]
 pub struct ContactOptions {
+    /// Minimum MAPQ for both ends (the mate's from `MQ:i` when present).
     pub min_mapq: u8,
+    /// Keep records flagged as duplicates.
     pub keep_duplicates: bool,
     /// contacts from SA:Z of unpaired primary records
     pub chimeric: bool,
@@ -39,15 +46,24 @@ impl Default for ContactOptions {
     }
 }
 
+/// Record and contact counts from [`contacts`].
 #[derive(Clone, Debug, Default)]
 pub struct ContactStats {
+    /// Containers read.
     pub containers: u64,
+    /// Records decoded.
     pub records: u64,
+    /// Primary, mapped records.
     pub primary: u64,
+    /// Of those, paired.
     pub paired: u64,
+    /// Skipped as duplicates.
     pub duplicates: u64,
+    /// Skipped for low MAPQ.
     pub low_mapq: u64,
+    /// Contacts from read pairs.
     pub pair_contacts: u64,
+    /// Contacts from chimeric (`SA:Z`) alignments.
     pub chimeric_contacts: u64,
 }
 

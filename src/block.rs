@@ -4,23 +4,33 @@ use crate::error::{Error, Result, fmt_err};
 use crate::io::Cursor;
 use std::io::Read;
 
-/// Block content types.
+/// Block content type: the SAM header (first container only).
 pub const FILE_HEADER: u8 = 0;
+/// Block content type: a container's compression header.
 pub const COMPRESSION_HEADER: u8 = 1;
+/// Block content type: a slice header.
 pub const SLICE_HEADER: u8 = 2;
+/// Block content type: external data (one or more data series).
 pub const EXTERNAL: u8 = 4;
+/// Block content type: the slice's core bit stream.
 pub const CORE: u8 = 5;
 
 /// A block as stored: header fields and its (still compressed) bytes.
 #[derive(Clone, Debug)]
 pub struct RawBlock<'a> {
+    /// Compression method (0 raw, 1 gzip, 2 bzip2, 4 rANS 4x8, 5 rANS Nx16, ...).
     pub method: u8,
+    /// Content type ([`FILE_HEADER`], [`EXTERNAL`], ...).
     pub content_type: u8,
+    /// Content ID: which data series an external block holds.
     pub content_id: i32,
+    /// Size once decompressed.
     pub raw_size: usize,
+    /// The stored (compressed) bytes.
     pub data: &'a [u8],
 }
 
+/// Reads one block header and its bytes (and the CRC32 when `crc`, CRAM 3).
 pub fn read_block<'a>(c: &mut Cursor<'a>, crc: bool) -> Result<RawBlock<'a>> {
     let method = c.u8()?;
     let content_type = c.u8()?;
@@ -37,6 +47,7 @@ pub fn read_block<'a>(c: &mut Cursor<'a>, crc: bool) -> Result<RawBlock<'a>> {
     Ok(RawBlock { method, content_type, content_id, raw_size: raw_size as usize, data })
 }
 
+/// Name of a compression method.
 pub fn method_name(m: u8) -> &'static str {
     match m {
         0 => "raw",

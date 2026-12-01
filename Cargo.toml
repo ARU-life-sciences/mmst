@@ -6,6 +6,8 @@ rust-version = "1.88"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
 license = "MIT"
 readme = "README.md"
+keywords = ["cram", "bam", "sam", "genomics", "bioinformatics"]
+categories = ["science", "parser-implementations"]
 
 [dependencies]
 # pure-Rust backends: libbz2-rs-sys and zlib-rs

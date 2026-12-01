@@ -18,37 +18,67 @@ use std::io::{ErrorKind, Read};
 
 /// Data series, in [`SERIES`] order.
 pub mod ds {
+    /// BAM flags.
     pub const BF: usize = 0;
+    /// CRAM flags (quality stored, detached mate, mate downstream, no sequence).
     pub const CF: usize = 1;
+    /// Reference ID (multi-reference slices only).
     pub const RI: usize = 2;
+    /// Read length.
     pub const RL: usize = 3;
+    /// Alignment position (delta-coded when the compression header says so).
     pub const AP: usize = 4;
+    /// Read group.
     pub const RG: usize = 5;
+    /// Read name.
     pub const RN: usize = 6;
+    /// Mate flags (detached mates).
     pub const MF: usize = 7;
+    /// Mate reference ID (detached mates).
     pub const NS: usize = 8;
+    /// Mate position (detached mates).
     pub const NP: usize = 9;
+    /// Template size (detached mates).
     pub const TS: usize = 10;
+    /// Records to the mate in the same slice (attached mates).
     pub const NF: usize = 11;
+    /// Tag line: index into the tag dictionary.
     pub const TL: usize = 12;
+    /// Number of read features.
     pub const FN: usize = 13;
+    /// Read feature code.
     pub const FC: usize = 14;
+    /// Read feature position.
     pub const FP: usize = 15;
+    /// Deletion length.
     pub const DL: usize = 16;
+    /// Bases (read feature `b`).
     pub const BB: usize = 17;
+    /// Quality scores (read feature `q`).
     pub const QQ: usize = 18;
+    /// Base substitution code.
     pub const BS: usize = 19;
+    /// Inserted bases.
     pub const IN: usize = 20;
+    /// Reference skip length.
     pub const RS: usize = 21;
+    /// Padding length.
     pub const PD: usize = 22;
+    /// Hard clip length.
     pub const HC: usize = 23;
+    /// Soft-clipped bases.
     pub const SC: usize = 24;
+    /// Mapping quality.
     pub const MQ: usize = 25;
+    /// Base (read feature `B`/`i`, or the bases of an unmapped read).
     pub const BA: usize = 26;
+    /// Quality score.
     pub const QS: usize = 27;
+    /// Number of data series.
     pub const N: usize = 28;
 }
 
+/// Two-letter keys of the data series, indexed by the constants in [`ds`].
 pub const SERIES: [&[u8; 2]; ds::N] = [
     b"BF", b"CF", b"RI", b"RL", b"AP", b"RG", b"RN", b"MF", b"NS", b"NP", b"TS", b"NF", b"TL", b"FN", b"FC",
     b"FP", b"DL", b"BB", b"QQ", b"BS", b"IN", b"RS", b"PD", b"HC", b"SC", b"MQ", b"BA", b"QS",
@@ -66,11 +96,14 @@ pub fn tag_key(name: [u8; 2], ty: u8) -> u32 {
 /// @SQ lines of the SAM header.
 #[derive(Clone, Debug, Default)]
 pub struct SamHeader {
+    /// The header text.
     pub text: String,
+    /// Reference sequences in @SQ order: (SN, LN); record `ref_id`s index this.
     pub refs: Vec<(String, u64)>,
 }
 
 impl SamHeader {
+    /// Parses SAM header text (only @SQ lines are interpreted).
     pub fn parse(text: &str) -> Self {
         let refs = text
             .lines()
@@ -90,20 +123,31 @@ impl SamHeader {
         Self { text: text.to_string(), refs }
     }
 
+    /// Index of the reference sequence called `name`.
     pub fn ref_id(&self, name: &str) -> Option<usize> {
         self.refs.iter().position(|(n, _)| n == name)
     }
 }
 
+/// A container: its header fields and its blocks, still compressed.
+/// Containers are independent, so they can be parsed and decoded in parallel.
 #[derive(Clone, Debug)]
 pub struct Container {
+    /// Reference ID of the records (-1 unmapped, -2 several).
     pub ref_id: i32,
+    /// First alignment position (1-based).
     pub start: i32,
+    /// Alignment span.
     pub span: i32,
+    /// Number of records.
     pub n_records: i32,
+    /// Index of the first record in the file.
     pub record_counter: i64,
+    /// Number of blocks.
     pub n_blocks: i32,
+    /// Offsets of the slices within `data`.
     pub landmarks: Vec<i32>,
+    /// The container's blocks.
     pub data: Vec<u8>,
     /// CRAM major version (blocks carry a CRC32 from 3)
     pub major: u8,
@@ -141,12 +185,16 @@ fn read_ltf8<R: Read>(r: &mut R) -> Result<i64> {
 /// Reads containers one after another.
 pub struct Reader<R: Read> {
     r: R,
+    /// CRAM major version.
     pub major: u8,
+    /// CRAM minor version.
     pub minor: u8,
+    /// The SAM header.
     pub header: SamHeader,
 }
 
 impl<R: Read> Reader<R> {
+    /// Reads the file definition and the SAM header container.
     pub fn new(mut r: R) -> Result<Self> {
         let mut fd = [0u8; 26];
         r.read_exact(&mut fd)?;
@@ -209,16 +257,23 @@ fn read_container<R: Read>(r: &mut R, major: u8) -> Result<Option<Container>> {
     Ok(Some(Container { ref_id, start, span, n_records, record_counter, n_blocks, landmarks, data, major }))
 }
 
+/// How a container's records are encoded.
 #[derive(Clone, Debug)]
 pub struct CompressionHeader {
+    /// Read names are stored (preservation map `RN`).
     pub read_names: bool,
+    /// Alignment positions are deltas (preservation map `AP`).
     pub ap_delta: bool,
+    /// Tag dictionary: each line lists the tag keys (see [`tag_key`]) of a record.
     pub tag_lines: Vec<Vec<u32>>,
+    /// Encoding of each data series, indexed by the constants in [`ds`].
     pub series: Vec<Encoding>,
+    /// Encoding of each tag, by tag key.
     pub tags: HashMap<u32, Encoding>,
 }
 
 impl CompressionHeader {
+    /// Parses a decompressed compression header block.
     pub fn parse(d: &[u8]) -> Result<Self> {
         let mut c = Cursor::new(d);
         let (mut read_names, mut ap_delta) = (true, true);
@@ -280,14 +335,22 @@ impl CompressionHeader {
     }
 }
 
+/// A slice's header fields.
 #[derive(Clone, Debug)]
 pub struct SliceHeader {
+    /// Reference ID (-1 unmapped, -2 several: records carry `RI`).
     pub ref_id: i32,
+    /// First alignment position (1-based).
     pub start: i32,
+    /// Alignment span.
     pub span: i32,
+    /// Number of records.
     pub n_records: i32,
+    /// Index of the first record in the file.
     pub record_counter: i64,
+    /// Number of blocks in the slice.
     pub n_blocks: i32,
+    /// Content IDs of the slice's blocks.
     pub content_ids: Vec<i32>,
 }
 
@@ -306,9 +369,14 @@ impl SliceHeader {
     }
 }
 
+/// A slice: its header, the core bit stream (decompressed) and its external
+/// blocks (still compressed; [`decode_slice`] decompresses only those it reads).
 pub struct Slice<'a> {
+    /// Header fields.
     pub header: SliceHeader,
+    /// The core bit stream.
     pub core: std::borrow::Cow<'a, [u8]>,
+    /// External blocks.
     pub external: Vec<RawBlock<'a>>,
 }
 
@@ -357,6 +425,7 @@ impl Container {
 /// What a record walk should produce.
 #[derive(Clone, Debug, Default)]
 pub struct Want {
+    /// Mapping quality.
     pub mapq: bool,
     /// mate reference, position, flags and template length
     pub mate: bool,
@@ -370,15 +439,21 @@ pub struct Want {
 /// A decoded record, holding only what was asked for.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
+    /// BAM flags (mate-reverse and mate-unmapped filled in from the mate).
     pub flag: u16,
+    /// CRAM flags.
     pub cram_flags: u8,
+    /// Reference ID (index into [`SamHeader::refs`]; -1 unmapped).
     pub ref_id: i32,
     /// 1-based leftmost position (0 when unmapped and unplaced)
     pub pos: i64,
     /// 255 when not decoded
     pub mapq: u8,
+    /// Mate reference ID (-1 if none or not asked for).
     pub mate_ref: i32,
+    /// Mate position (1-based; 0 if none).
     pub mate_pos: i64,
+    /// Template length (detached mates only).
     pub tlen: i32,
     /// records to the mate within the slice (attached mates), else -1
     pub next_frag: i32,
@@ -389,6 +464,7 @@ pub struct Record {
 }
 
 impl Record {
+    /// Value of a kept tag, as stored (BAM binary form; strings may end in NUL).
     pub fn tag(&self, name: &[u8; 2]) -> Option<&[u8]> {
         self.tags.iter().find(|t| &t.0 == name).map(|t| t.2.as_slice())
     }

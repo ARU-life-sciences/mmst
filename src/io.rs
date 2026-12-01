@@ -2,25 +2,32 @@
 
 use crate::error::{Result, fmt_err};
 
+/// A position in a byte buffer.
 #[derive(Clone, Debug)]
 pub struct Cursor<'a> {
+    /// The buffer.
     pub buf: &'a [u8],
+    /// The next byte to read.
     pub pos: usize,
 }
 
 impl<'a> Cursor<'a> {
+    /// A cursor at the start of `buf`.
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
+    /// Bytes left.
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
 
+    /// True when no bytes are left.
     pub fn is_empty(&self) -> bool {
         self.pos >= self.buf.len()
     }
 
+    /// Next byte.
     #[inline]
     pub fn u8(&mut self) -> Result<u8> {
         match self.buf.get(self.pos) {
@@ -32,11 +39,13 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Next byte, without moving.
     #[inline]
     pub fn peek(&self) -> Option<u8> {
         self.buf.get(self.pos).copied()
     }
 
+    /// Next `n` bytes.
     #[inline]
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.remaining() {
@@ -47,11 +56,13 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
+    /// Little-endian u32.
     pub fn u32_le(&mut self) -> Result<u32> {
         let b = self.bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// Little-endian i32.
     pub fn i32_le(&mut self) -> Result<i32> {
         Ok(self.u32_le()? as i32)
     }

@@ -12,6 +12,7 @@ const TOTFREQ: u32 = 1 << TF_SHIFT;
 const MASK: u32 = TOTFREQ - 1;
 const RANS_L: u32 = 1 << 23;
 
+/// Decodes a rANS 4x8 stream (order 0 or 1).
 pub fn decode_4x8(inp: &[u8]) -> Result<Vec<u8>> {
     let mut c = Cursor::new(inp);
     let order = c.u8()?;

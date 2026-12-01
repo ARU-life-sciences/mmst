@@ -3,21 +3,43 @@
 use crate::error::{Error, Result, fmt_err};
 use crate::io::Cursor;
 
+/// How a data series or tag is encoded.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Encoding {
+    /// Series absent.
     Null,
-    /// values in an external block (ITF8 for integers, raw bytes otherwise)
+    /// Values in the external block with this content ID (ITF8 for
+    /// integers, raw bytes otherwise).
     External(i32),
-    /// canonical Huffman code in the core bit stream; one symbol of length
-    /// 0 reads no bits
+    /// Canonical Huffman code in the core bit stream; a single symbol of
+    /// length 0 reads no bits.
     Huffman(Huffman),
+    /// A length (first encoding), then that many bytes (second encoding).
     ByteArrayLen(Box<Encoding>, Box<Encoding>),
+    /// Bytes up to a stop byte, in the external block with this content ID.
     ByteArrayStop(u8, i32),
-    Beta { offset: i32, nbits: u32 },
-    Subexp { offset: i32, k: u32 },
-    Gamma { offset: i32 },
+    /// Fixed-width integer from the core stream.
+    Beta {
+        /// subtracted from the value read
+        offset: i32,
+        /// bits per value
+        nbits: u32,
+    },
+    /// Sub-exponential code from the core stream.
+    Subexp {
+        /// subtracted from the value read
+        offset: i32,
+        /// code parameter
+        k: u32,
+    },
+    /// Elias gamma code from the core stream.
+    Gamma {
+        /// subtracted from the value read
+        offset: i32,
+    },
 }
 
+/// Canonical Huffman code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Huffman {
     /// (code length, code, symbol), sorted by length then code
@@ -74,6 +96,7 @@ impl Huffman {
 }
 
 impl Encoding {
+    /// Parses an encoding (codec ID and parameters).
     pub fn parse(c: &mut Cursor) -> Result<Self> {
         let id = c.itf8()?;
         let params = c.byte_array()?;
@@ -134,10 +157,12 @@ pub struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    /// A reader at the first bit of `buf`.
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, byte: 0, bit: 0 }
     }
 
+    /// Next bit.
     #[inline]
     pub fn bit(&mut self) -> Result<u32> {
         let Some(&b) = self.buf.get(self.byte) else {
@@ -152,6 +177,7 @@ impl<'a> BitReader<'a> {
         Ok(v as u32)
     }
 
+    /// Next `n` bits as an integer, most significant first.
     #[inline]
     pub fn bits(&mut self, n: u32) -> Result<u32> {
         let mut v = 0u32;
@@ -165,11 +191,13 @@ impl<'a> BitReader<'a> {
 /// The streams of one slice: the core bit stream and external blocks
 /// (decompressed on first use).
 pub struct Streams<'a> {
+    /// The core bit stream.
     pub core: BitReader<'a>,
     ext: Vec<(i32, crate::block::RawBlock<'a>, Option<Vec<u8>>, usize)>,
 }
 
 impl<'a> Streams<'a> {
+    /// Streams over a slice's core and external blocks.
     pub fn new(core: &'a [u8], ext: Vec<crate::block::RawBlock<'a>>) -> Self {
         Self { core: BitReader::new(core), ext: ext.into_iter().map(|b| (b.content_id, b, None, 0)).collect() }
     }
