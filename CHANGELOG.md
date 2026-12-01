@@ -1,9 +1,10 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (unreleased; name drawn: Perebea)
 
-Full records, every CRAM 3.1 profile, samtools-style summaries, region
-queries, and reading only the bytes a task needs.
+Full records, every CRAM 3.1 profile, BAM and SAM input, CRAM 3.1 writing,
+`.crai` building, samtools-style summaries, region queries, and reading
+only the bytes a task needs.
 
 ### Decoding
 
