@@ -16,7 +16,7 @@ cargo install mmst    # the mmst command
 | Command | Output, as samtools gives it |
 |---|---|
 | `mmst view FILE [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai` |
-| `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5]` | CRAM 3.0 (`samtools view -C`), from CRAM, BAM or SAM |
+| `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5] [--cram-version 3.0]` | CRAM 3.1 (`samtools view -C`; 3.0 on request), from CRAM, BAM or SAM |
 | `mmst index FILE.cram [-o OUT.crai]` | `samtools index` |
 | `mmst flagstat FILE.cram` | `samtools flagstat` |
 | `mmst idxstats FILE.cram` | `samtools idxstats` |
@@ -72,7 +72,7 @@ The library also provides:
 - **`stats`:** flagstat, idxstats, window depth and FASTQ.
 - **`bgzf`:** BGZF compression in independent blocks, for compressing output on many threads.
 - **`open`, `Source`:** CRAM, BAM and SAM readers behind one trait; the walkers and commands take any of them.
-- **`write`:** CRAM 3.0 writing, encoding containers on any thread.
+- **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container.
 - **`index::build`:** the `.crai` of a CRAM file.
 - **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files.
 - **`Records`:** reusable storage, so decoding reuses buffers instead of allocating.
@@ -81,13 +81,13 @@ The library also provides:
 
 | | |
 |---|---|
-| Formats | reading CRAM 3.0 and 3.1 (every samtools profile: fast, normal, small, archive), BAM, SAM; writing CRAM 3.0 |
+| Formats | reading CRAM 3.0 and 3.1 (every samtools profile: fast, normal, small, archive), BAM, SAM; writing CRAM 3.1 (rANS Nx16, name tokeniser, gzip) and 3.0 |
 | Block codecs | raw, gzip, bzip2, rANS 4x8, rANS Nx16, arith, fqzcomp, tok3 (not lzma) |
 | Encodings | all CRAM 3.0 encodings |
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Backends are pure Rust: zlib-rs and libbz2-rs-sys. Writing is CRAM 3.0; BAM output and BAM indexes (`.bai`/`.csi`) are not supported.
+Backends are pure Rust: zlib-rs and libbz2-rs-sys. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
 
 ## Validation
 
@@ -98,7 +98,7 @@ Backends are pure Rust: zlib-rs and libbz2-rs-sys. Writing is CRAM 3.0; BAM outp
 - **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
 - **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
 - **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM.
-- **CRAM written by mmst:** samtools decodes it exactly as the input decodes, for the test data and the four ToL Hi-C subsets (5-7% smaller than samtools' CRAM 3.0), a PacBio subset with multi-reference slices and reads without bases (11% smaller), and raw HiFi records.
+- **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
 
 ## Speed
 
@@ -114,6 +114,15 @@ Whole Tree of Life CRAMs on a farm node with nothing cached, 4 threads for each 
 | `fastq -1 R1.fq.gz -2 R2.fq.gz`, raw Hi-C CRAM (3.7 GB), 16 threads | 27 s, 2.78 GB per file | 78 s, 2.83 GB |
 | `view` to SAM, PacBio CRAM (8.8M reads) | 461 s | 488 s |
 | `depth`, PacBio CRAM, 100 kb windows | 14 s | |
+
+Writing CRAM 3.1 (`view -o`, samtools `view -C --output-fmt-option version=3.1`), whole ToL CRAMs, 16 threads:
+
+| | mmst | samtools |
+|---|---|---|
+| Hi-C CRAM (433M reads) | 296 s, 0.55 GB memory, 9.39 GB file | 333 s, 1.66 GB, 9.10 GB |
+| PacBio CRAM (8.8M reads) | 139 s, 3.69 GB file | 166 s, 3.60 GB |
+
+samtools decodes both mmst files identically to the originals. mmst uses about a third more CPU time than samtools on Hi-C, and about the same on PacBio.
 
 On 18 other Hi-C CRAMs read cold, `flagstat` ran at a median 750 MB/s against samtools' 185 MB/s. The two SAM and FASTQ runs were piped through `md5sum`, which probably limits both tools. Single-threaded `view` of 400,000 Hi-C records takes 0.55 s, against samtools' 1.07 s.
 

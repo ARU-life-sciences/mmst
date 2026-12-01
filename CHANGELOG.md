@@ -40,18 +40,22 @@ queries, and reading only the bytes a task needs.
   On a raw ToL HiFi BAM, SAM and FASTQ output match samtools.
 - `index::build` and `mmst index` write the `.crai` exactly as samtools
   index does (whole ToL Hi-C and PacBio indexes identical).
-- `write`: CRAM 3.0 writing. `encode` turns a batch of records into a
+- `write`: CRAM writing, 3.1 by default (as samtools since 1.22) or 3.0
+  (`--cram-version 3.0`). `encode` turns a batch of records into a
   container on any thread; `Writer` writes them in order and returns the
-  index. Mapped reads are stored against the reference (with slice MD5s);
-  each data series has its own block, compressed with the smallest of
-  rANS 4x8 order 0/1 (new encoder), gzip and bzip2 (large blocks pick
-  the codec on a 256 KiB sample: binned Illumina qualities favour rANS,
-  crumble-quantised PacBio qualities bzip2). Records decode exactly
-  as written, tag order included: MD/NM are dropped only when decoders
-  regenerate them identically, and `cF` stops decoders adding them to
-  reads that had none. `mmst view IN -o OUT.cram -T REF [--write-index]`.
-  On ToL Hi-C and PacBio CRAMs, samtools decodes mmst's output identically
-  to the original, and files are 5-11% smaller than samtools' CRAM 3.0.
+  index; `Encoder` tries every codec on the first container and only the
+  ones that did well there on the rest (output is the same for any number
+  of threads). Mapped reads are stored against the reference (with slice
+  MD5s), and mates in the same slice are attached when decoders rebuild
+  their mate fields and template lengths exactly. Codecs are new encoders:
+  rANS Nx16 (order 0/1, bit-packing, run-length coding, byte lanes) and
+  the name tokeniser for CRAM 3.1, rANS 4x8 for 3.0, plus gzip (and
+  bzip2 for 3.0, or from `-l 7`). Records decode exactly as written, tag
+  order included: MD/NM are dropped only when decoders regenerate them
+  identically, and `cF` stops decoders adding them to reads that had
+  none. `mmst view IN -o OUT.cram -T REF [--write-index]`. On ToL Hi-C
+  and PacBio CRAMs, samtools decodes mmst's output identically to the
+  original.
 
 ### Output and summaries
 

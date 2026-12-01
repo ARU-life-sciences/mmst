@@ -1,29 +1,42 @@
-//! CRAM 3.0 writing.
+//! CRAM 3.1 and 3.0 writing.
 //!
 //! [`encode`] turns a batch of [`Record`]s into one container (one slice)
 //! without touching shared state, so batches can be encoded on many
 //! threads; [`Writer`] then writes them in order, numbering records and
-//! building the `.crai` index as it goes.
+//! building the `.crai` index as it goes. For whole files, [`Encoder`]
+//! learns from the first container which codecs suit each block and tries
+//! only those afterwards, which is several times faster.
 //!
 //! Mapped reads are stored as differences from the reference, which must
 //! be given. Every data series has its own external block, compressed
-//! with whichever of rANS (order 0 or 1), gzip and bzip2 is smallest. Read names,
-//! mate fields and template lengths are stored as they are, so files
-//! decode to exactly the records written: MD and NM are dropped only when
-//! a decoder will regenerate them identically, and otherwise kept (or,
-//! when a read had none, marked with htslib's `cF` tag so that none are
-//! added).
+//! with the smallest of the version's codecs: for CRAM 3.1, rANS Nx16
+//! (with bit-packing, run-length coding and byte lanes) and gzip, and the
+//! name tokeniser for read names; for CRAM 3.0, rANS 4x8, gzip and bzip2.
+//! Mates in the same slice are attached (their mate fields left for the
+//! decoder to fill in) only when it rebuilds them exactly; everything else
+//! is stored as it is, so files decode to exactly the records written: MD
+//! and NM are dropped only when a decoder will regenerate them
+//! identically, and otherwise kept (or, when a read had none, marked with
+//! htslib's `cF` tag so that none are added).
 //!
 //! ```no_run
 //! use mmst::{Fasta, Source, Want};
-//! use mmst::write::{Writer, encode};
+//! use mmst::write::{Encoder, Options, Writer};
 //!
 //! let mut input = mmst::open("in.bam")?;
 //! let header = input.header().clone();
 //! let fasta = Fasta::open("ref.fa")?;
 //! let mut w = Writer::new(std::fs::File::create("out.cram")?, &header)?;
-//! mmst::par::for_each_container_with(&mut input, 16, &Want::all(), &Default::default(),
-//!     |_, recs| encode(recs, &header, Some(&fasta), 5),
+//! // learn from the first chunk, then encode the rest on all threads
+//! let mut enc = Encoder::new(Options::default());
+//! let want = Want::all();
+//! let mut first = mmst::Records::new();
+//! if let Some(c) = input.next_chunk(&want)? {
+//!     mmst::AnyReader::decode(&c, &want, &Default::default(), &mut first)?;
+//!     w.write(enc.learn(&first, &header, Some(&fasta))?)?;
+//! }
+//! mmst::par::for_each_container_with(&mut input, 16, &want, &Default::default(),
+//!     |_, recs| enc.encode(recs, &header, Some(&fasta)),
 //!     |c| w.write(c).is_ok())?;
 //! let index = w.finish()?;
 //! index.write("out.cram.crai")?;
@@ -37,6 +50,23 @@ use crate::io::{put_itf8, put_ltf8};
 use crate::reference::Reference;
 use std::collections::HashMap;
 use std::io::Write;
+
+/// How to write: CRAM 3.1 (default, as samtools since 1.22) or 3.0, and
+/// how hard to compress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Minor version: 1 (CRAM 3.1: rANS Nx16 and the name tokeniser) or 0
+    /// (CRAM 3.0: rANS 4x8, gzip, bzip2; readable by older tools).
+    pub minor: u8,
+    /// gzip level tried alongside rANS; from 7, bzip2 is tried too (slow).
+    pub level: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { minor: 1, level: 5 }
+    }
+}
 
 /// Content ID of a data series' external block.
 fn sid(s: usize) -> i32 {
@@ -74,51 +104,206 @@ fn block(out: &mut Vec<u8>, method: u8, ctype: u8, id: i32, raw: usize, data: &[
     out.extend_from_slice(&crc.sum().to_le_bytes());
 }
 
-/// One codec's output: (CRAM method, bytes).
-fn run(method: u8, order: u8, data: &[u8], level: u32) -> Vec<u8> {
-    match method {
-        1 => {
-            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level.min(9)));
-            gz.write_all(data).expect("writing to memory");
-            gz.finish().expect("writing to memory")
+/// A codec to try: CRAM method and its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Gzip,
+    Bzip2,
+    Rans4x8(u8),
+    /// order, bit-pack, run-length
+    RansNx16(u8, bool, bool),
+    /// the name tokeniser (read names, CRAM 3.1)
+    Tok3,
+}
+
+impl Codec {
+    fn method(self) -> u8 {
+        match self {
+            Codec::Gzip => 1,
+            Codec::Bzip2 => 2,
+            Codec::Rans4x8(_) => 4,
+            Codec::RansNx16(..) => 5,
+            Codec::Tok3 => 8,
         }
-        2 => {
-            let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
-            bz.write_all(data).expect("writing to memory");
-            bz.finish().expect("writing to memory")
-        }
-        _ => crate::rans::encode_4x8(data, order),
+    }
+
+    /// None if the codec cannot code this data (tok3: too many tokens).
+    fn run(self, data: &[u8], level: u32) -> Option<Vec<u8>> {
+        Some(match self {
+            Codec::Gzip => {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level.min(9)));
+                gz.write_all(data).expect("writing to memory");
+                gz.finish().expect("writing to memory")
+            }
+            Codec::Bzip2 => {
+                let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
+                bz.write_all(data).expect("writing to memory");
+                bz.finish().expect("writing to memory")
+            }
+            Codec::Rans4x8(o) => crate::rans::encode_4x8(data, o),
+            Codec::RansNx16(o, p, r) => crate::rans_nx16::encode_nx16(data, o, p, r),
+            Codec::Tok3 => crate::tok3::encode(&split_names(data))?,
+        })
     }
 }
 
-/// The smallest of rANS order 0 / 1, gzip and (from `level` 5) bzip2. The
-/// winner depends on the data (binned Illumina qualities favour rANS,
-/// crumble-quantised PacBio qualities bzip2, soft clips gzip), so large
-/// blocks try every codec on a 256 KiB sample, as htslib does, and
-/// compress in full only with the best.
-fn compress(data: &[u8], level: u32) -> (u8, Vec<u8>) {
+/// Codecs learned from one container by [`Encoder::learn`]: those within
+/// 2% of the best there, best first, per block (data series or tag) and
+/// per token stream of the read names.
+#[derive(Debug, Default)]
+struct Learned {
+    blocks: HashMap<u64, Vec<Codec>>,
+    names: HashMap<u32, Vec<crate::tok3::Stream>>,
+}
+
+/// NUL-terminated names.
+fn split_names(data: &[u8]) -> Vec<&[u8]> {
+    data.strip_suffix(&[0]).unwrap_or(data).split(|&b| b == 0).collect()
+}
+
+/// Read names with the name tokeniser, each token stream coded as learned
+/// (or learning, or trying the codings that suit it).
+fn tok3_names(data: &[u8], mode: &mut Mode) -> Option<Vec<u8>> {
+    use crate::tok3::{candidates, smallest};
+    let names = split_names(data);
+    match mode {
+        Mode::Learn(l) => crate::tok3::encode_with(&names, &mut |id, s, words| {
+            let (out, mut sizes) = smallest(s, &candidates(s, words));
+            sizes.sort_by_key(|x| x.1);
+            let best = sizes[0].1;
+            l.names.insert(id, sizes.iter().take_while(|x| x.1 * 100 <= best * 102).take(2).map(|x| x.0).collect());
+            out
+        }),
+        Mode::Use(l) => crate::tok3::encode_with(&names, &mut |id, s, words| match l.names.get(&id) {
+            Some(cs) => smallest(s, cs).0,
+            None => smallest(s, &candidates(s, words)).0,
+        }),
+        Mode::Sample => crate::tok3::encode(&names),
+    }
+}
+
+/// How [`compress`] chooses: rank the codecs on a sample, try them all in
+/// full and remember the best, or use what was remembered.
+enum Mode<'a> {
+    Sample,
+    Learn(&'a mut Learned),
+    Use(&'a Learned),
+}
+
+/// The codecs worth trying on `data` (or a sample of it): bit-packing
+/// only for at most 16 distinct bytes, run-length coding only when runs
+/// cover a fair share of it, order 1 only when there is enough data to
+/// pay for its tables.
+fn candidates(data: &[u8], o: &Options) -> Vec<Codec> {
+    let mut v = Vec::with_capacity(9);
+    if o.minor >= 1 {
+        let h = crate::rans_nx16::histogram(data);
+        let distinct = h.iter().filter(|&&c| c > 0).count();
+        let mut runs = 1usize;
+        for w in data.windows(2) {
+            runs += usize::from(w[0] != w[1]);
+        }
+        let pack = (2..=16).contains(&distinct);
+        let rle = data.len() - runs > data.len() / 8;
+        let o1 = data.len() >= 1024;
+        v.push(Codec::RansNx16(0, false, false));
+        if o1 {
+            v.push(Codec::RansNx16(1, false, false));
+        }
+        if pack {
+            v.push(Codec::RansNx16(0, true, false));
+            if o1 {
+                v.push(Codec::RansNx16(1, true, false));
+            }
+        }
+        if rle {
+            v.push(Codec::RansNx16(0, false, true));
+            if o1 {
+                v.push(Codec::RansNx16(1, false, true));
+            }
+            if pack {
+                v.push(Codec::RansNx16(0, true, true));
+            }
+        }
+    } else {
+        v.extend([Codec::Rans4x8(0), Codec::Rans4x8(1)]);
+    }
+    v.push(Codec::Gzip);
+    // bzip2 is slow: CRAM 3.0 tries it from level 5 (it has no run-length
+    // rANS for quantised qualities), CRAM 3.1 from level 7
+    let bz_level = if o.minor >= 1 { 7 } else { 5 };
+    if o.level >= bz_level && data.len() >= 4096 {
+        v.push(Codec::Bzip2);
+    }
+    v
+}
+
+/// Compresses one block with the smallest of the codecs for this CRAM
+/// version (read names also with the name tokeniser in 3.1). The winner
+/// depends on the data (binned Illumina qualities favour order-1 rANS,
+/// quantised PacBio qualities order-1 with run-length coding, soft clips
+/// gzip). Trying every codec in full on every block costs several times
+/// the encoding itself, so [`Encoder`] tries them all on its first
+/// container only and later uses the codecs that came close there. Without
+/// that (or for blocks the first container lacked), blocks over 128 KiB
+/// rank the codecs on a sample of four pieces spread through the block,
+/// and only those within 4% of the best there are run in full.
+fn compress(data: &[u8], o: &Options, key: u64, names: bool, mode: &mut Mode) -> (u8, Vec<u8>) {
     if data.len() < 32 {
         return (0, data.to_vec());
     }
-    let mut candidates: Vec<(u8, u8)> = vec![(4, 0), (4, 1), (1, 0)];
-    if level >= 5 && data.len() >= 4096 {
-        candidates.push((2, 0));
-    }
-    const SAMPLE: usize = 256 << 10;
-    if data.len() > 2 * SAMPLE {
-        let sample = &data[..SAMPLE];
-        let &(m, o) = candidates.iter().min_by_key(|&&(m, o)| run(m, o, sample, level).len()).expect("a codec");
-        let out = run(m, o, data, level);
-        return if out.len() < data.len() { (m, out) } else { (0, data.to_vec()) };
-    }
-    let mut best = (0u8, data.to_vec());
-    for &(m, o) in &candidates {
-        let out = run(m, o, data, level);
-        if out.len() < best.1.len() {
-            best = (m, out);
+    let all = || {
+        let mut v = candidates(data, o);
+        if names && o.minor >= 1 {
+            v.push(Codec::Tok3);
+        }
+        v
+    };
+    let full: Vec<Codec> = match mode {
+        Mode::Use(l) if l.blocks.contains_key(&key) => l.blocks[&key].clone(),
+        Mode::Learn(_) => all(),
+        _ => {
+            const PIECE: usize = 32 << 10;
+            if data.len() > 8 * PIECE {
+                let mut sample = Vec::with_capacity(4 * PIECE);
+                for k in 0..4 {
+                    let at = k * (data.len() - PIECE) / 3;
+                    sample.extend_from_slice(&data[at..at + PIECE]);
+                }
+                let sized: Vec<(Codec, usize)> = candidates(&sample, o)
+                    .into_iter()
+                    .filter_map(|c| c.run(&sample, o.level).map(|x| (c, x.len())))
+                    .collect();
+                let min = sized.iter().map(|x| x.1).min().expect("a codec");
+                let mut v: Vec<Codec> = sized.into_iter().filter(|x| x.1 * 100 <= min * 104).map(|x| x.0).collect();
+                // names cannot be sampled (tokens refer to earlier names)
+                if names && o.minor >= 1 {
+                    v.push(Codec::Tok3);
+                }
+                v
+            } else {
+                all()
+            }
+        }
+    };
+    let mut sized: Vec<(Codec, Vec<u8>)> = Vec::with_capacity(full.len());
+    for c in full {
+        let out = if c == Codec::Tok3 { tok3_names(data, mode) } else { c.run(data, o.level) };
+        if let Some(x) = out {
+            sized.push((c, x));
         }
     }
-    best
+    sized.sort_by_key(|x| x.1.len());
+    if let Mode::Learn(l) = mode
+        && let Some(best) = sized.first().map(|x| x.1.len())
+    {
+        let keep = sized.iter().take_while(|x| x.1.len() * 100 <= best * 102).take(2).map(|x| x.0).collect();
+        l.blocks.insert(key, keep);
+    }
+    match sized.into_iter().next() {
+        Some((c, out)) if out.len() < data.len() => (c.method(), out),
+        _ => (0, data.to_vec()),
+    }
 }
 
 /// Byte streams of the external blocks, by content ID.
@@ -220,10 +405,119 @@ enum Feat<'a> {
     Pad(i32),
 }
 
-/// Encodes records into one container. Mapped reads need `reference`.
-/// `level` is the gzip level tried alongside rANS.
-pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Reference>, level: u32) -> Result<Encoded> {
+/// Pairs of primary mates in the slice whose mate fields a decoder can
+/// rebuild exactly (htslib's `cram_decode_slice_xref`): for each record the
+/// number of records to its downstream mate (-1: none), and whether it is
+/// itself such a mate. Only those mates are stored without their mate
+/// fields, which take much space in coordinate-sorted Hi-C.
+fn mate_links(recs: &[Record]) -> (Vec<i32>, Vec<bool>) {
     let n = recs.len();
+    let (mut nf, mut down) = (vec![-1i32; n], vec![false; n]);
+    let mut open: HashMap<&[u8], usize> = HashMap::new();
+    for (k, r) in recs.iter().enumerate() {
+        if r.flag & 0x1 == 0 || r.flag & 0x900 != 0 || r.name.is_empty() {
+            continue;
+        }
+        match open.remove(r.name.as_slice()) {
+            Some(i) if rebuilds(&recs[i], r) && rebuilds(r, &recs[i]) => {
+                nf[i] = (k - i - 1) as i32;
+                down[k] = true;
+            }
+            Some(_) => {}
+            None => {
+                open.insert(&r.name, k);
+            }
+        }
+    }
+    (nf, down)
+}
+
+/// Would a decoder rebuild `r`'s flag, mate fields and template length
+/// from `r` and its attached mate `m`?
+fn rebuilds(r: &Record, m: &Record) -> bool {
+    let end = |x: &Record| if x.flag & 4 == 0 { (x.pos + x.ref_len() - 1).max(x.pos) } else { x.pos };
+    let aleft = r.pos.min(m.pos);
+    let left_cnt = usize::from(r.pos == aleft) + usize::from(m.pos == aleft);
+    let tlen = end(r).max(end(m)) - aleft + 1;
+    let same_ref = r.ref_id != -1 && r.ref_id == m.ref_id;
+    let mut t = if !same_ref {
+        0
+    } else if r.pos == aleft && (left_cnt == 1 || r.flag & 0x40 != 0) {
+        tlen
+    } else {
+        -tlen
+    };
+    let mut flag = r.flag | 0x1;
+    if m.flag & 0x4 != 0 {
+        flag |= 0x8;
+        t = 0;
+    }
+    if r.flag & 0x4 != 0 {
+        t = 0;
+    }
+    if m.flag & 0x10 != 0 {
+        flag |= 0x20;
+    }
+    flag == r.flag && r.mate_pos == m.pos && r.mate_ref == m.ref_id && r.tlen == t
+}
+
+/// Encodes records into one container. Mapped reads need `reference`.
+/// Each block's codec is chosen on its own (see [`Encoder`] for files).
+pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Reference>, o: &Options) -> Result<Encoded> {
+    encode_with(recs, header, reference, o, &mut Mode::Sample)
+}
+
+/// Encodes the containers of a file: learns from the first container which
+/// codecs suit each data series and tag ([`Encoder::learn`]), and tries
+/// only those on later containers ([`Encoder::encode`], callable from many
+/// threads). The output is the same whatever the number of threads.
+///
+/// ```no_run
+/// # fn demo(first: &[mmst::Record], rest: &[Vec<mmst::Record>], h: &mmst::SamHeader, fa: &mmst::Fasta) -> mmst::Result<()> {
+/// use mmst::write::{Encoder, Options, Writer};
+/// let mut w = Writer::new(std::fs::File::create("out.cram")?, h)?;
+/// let mut enc = Encoder::new(Options::default());
+/// w.write(enc.learn(first, h, Some(fa))?)?;
+/// for recs in rest {
+///     w.write(enc.encode(recs, h, Some(fa))?)?;
+/// }
+/// let index = w.finish()?;
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Default)]
+pub struct Encoder {
+    options: Options,
+    learned: Learned,
+}
+
+impl Encoder {
+    /// An encoder that has learned nothing yet.
+    pub fn new(options: Options) -> Self {
+        Encoder { options, learned: Learned::default() }
+    }
+
+    /// The options it writes with.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// Encodes `recs`, trying every codec in full on every block, and
+    /// remembers for later containers the codecs within 2% of the best.
+    pub fn learn(&mut self, recs: &[Record], header: &SamHeader, reference: Option<&dyn Reference>) -> Result<Encoded> {
+        let o = self.options;
+        encode_with(recs, header, reference, &o, &mut Mode::Learn(&mut self.learned))
+    }
+
+    /// Encodes `recs` with the learned codecs (blocks not seen while
+    /// learning choose on a sample, as [`encode`]).
+    pub fn encode(&self, recs: &[Record], header: &SamHeader, reference: Option<&dyn Reference>) -> Result<Encoded> {
+        encode_with(recs, header, reference, &self.options, &mut Mode::Use(&self.learned))
+    }
+}
+
+fn encode_with(recs: &[Record], header: &SamHeader, reference: Option<&dyn Reference>, o: &Options, mode: &mut Mode) -> Result<Encoded> {
+    let n = recs.len();
+    let (next_frag, downstream) = mate_links(recs);
     let multi = recs.windows(2).any(|w| w[0].ref_id != w[1].ref_id);
     let ref_id = if multi { -2 } else { recs.first().map_or(-1, |r| r.ref_id) };
     let sorted = recs.windows(2).all(|w| w[0].ref_id != w[1].ref_id || w[0].pos <= w[1].pos);
@@ -263,7 +557,7 @@ pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refere
     let mut last = start;
     let mut bases = 0u64;
     let mut keys: Vec<u32> = Vec::new();
-    for r in recs {
+    for (k, r) in recs.iter().enumerate() {
         let mut feats: Vec<(i64, Feat)> = Vec::new();
         // decoders tell mapped reads by the flag alone
         let mapped = r.flag & 4 == 0;
@@ -278,7 +572,15 @@ pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refere
         let rl = if has_seq { r.seq.len() } else if mapped { qlen.max(0) as usize } else { 0 };
         bases += rl as u64;
         let has_qual = !r.qual.is_empty() && r.qual[0] != 255 && has_seq;
-        let mut cf = 0x2i32; // detached: mate fields stored as they are
+        // detached: mate fields stored as they are; or the mate is further
+        // on in the slice (0x4), or this is that mate (neither)
+        let mut cf = if next_frag[k] >= 0 {
+            0x4
+        } else if downstream[k] {
+            0
+        } else {
+            0x2i32
+        };
         if has_qual {
             cf |= 0x1;
         }
@@ -439,11 +741,19 @@ pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refere
             st.int(ds::AP, r.pos as i32);
         }
         st.int(ds::RG, rg);
-        st.stop(ds::RN, &r.name);
-        st.int(ds::MF, i32::from(r.flag & 0x20 != 0) | (i32::from(r.flag & 0x8 != 0) << 1));
-        st.int(ds::NS, r.mate_ref);
-        st.int(ds::NP, r.mate_pos as i32);
-        st.int(ds::TS, r.tlen as i32);
+        {
+            let b = st.blocks.entry(sid(ds::RN)).or_default();
+            b.extend_from_slice(&r.name);
+            b.push(0);
+        }
+        if cf & 0x2 != 0 {
+            st.int(ds::MF, i32::from(r.flag & 0x20 != 0) | (i32::from(r.flag & 0x8 != 0) << 1));
+            st.int(ds::NS, r.mate_ref);
+            st.int(ds::NP, r.mate_pos as i32);
+            st.int(ds::TS, r.tlen as i32);
+        } else if cf & 0x4 != 0 {
+            st.int(ds::NF, next_frag[k]);
+        }
         st.int(ds::TL, tl);
         for t in stored {
             let k = tag_key(t.name, t.ty);
@@ -586,9 +896,18 @@ pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refere
         }
         series.push((ds::RG, ext(sid(ds::RG))));
         series.push((ds::NF, ext(sid(ds::NF))));
-        for s in [ds::RN, ds::IN, ds::SC] {
+        for s in [ds::IN, ds::SC] {
             series.push((s, stop(sid(s))));
         }
+        // names end in NUL, as the name tokeniser writes them
+        series.push((ds::RN, {
+            let mut e = vec![5u8];
+            let mut p = vec![0u8];
+            put_itf8(&mut p, sid(ds::RN));
+            put_itf8(&mut e, p.len() as i32);
+            e.extend_from_slice(&p);
+            e
+        }));
         let mut m = Vec::new();
         put_itf8(&mut m, series.len() as i32);
         for (s, e) in &series {
@@ -642,9 +961,13 @@ pub fn encode(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refere
     block(&mut slice_blocks, 0, crate::block::CORE, 0, 0, &[]);
     let mut ids: Vec<i32> = st.blocks.keys().copied().collect();
     ids.sort_unstable();
+    // tags are keyed by name and type: their content IDs depend on the
+    // order tags first appear in the container
+    let tag_of: HashMap<i32, u32> = tag_ids.iter().map(|(&k, &id)| (id, k)).collect();
     for &id in &ids {
         let raw = &st.blocks[&id];
-        let (method, data) = compress(raw, level);
+        let key = tag_of.get(&id).map_or(id as u64, |&k| (1 << 32) | k as u64);
+        let (method, data) = compress(raw, o, key, id == sid(ds::RN), mode);
         block(&mut slice_blocks, method, crate::block::EXTERNAL, id, raw.len(), &data);
     }
     // spans per reference, for the index
@@ -715,10 +1038,16 @@ fn container_header(length: usize, ref_id: i32, start: i64, span: i64, n: usize,
 }
 
 impl<W: Write> Writer<W> {
-    /// Writes the file definition and the SAM header.
-    pub fn new(mut w: W, header: &SamHeader) -> Result<Self> {
+    /// Writes the file definition (CRAM 3.1) and the SAM header.
+    pub fn new(w: W, header: &SamHeader) -> Result<Self> {
+        Self::with_options(w, header, &Options::default())
+    }
+
+    /// As [`Writer::new`], for the version in `o` (containers must be
+    /// encoded with the same options).
+    pub fn with_options(mut w: W, header: &SamHeader, o: &Options) -> Result<Self> {
         let mut def = Vec::with_capacity(26);
-        def.extend_from_slice(b"CRAM\x03\x00");
+        def.extend_from_slice(&[b'C', b'R', b'A', b'M', 3, o.minor]);
         let mut id = [0u8; 20];
         id[..4].copy_from_slice(b"mmst");
         def.extend_from_slice(&id);

@@ -16,8 +16,9 @@
 //! mates.
 //!
 //! Supported:
-//! - **Formats:** CRAM 3.0 and 3.1, every profile samtools writes (fast,
-//!   normal, small, archive).
+//! - **Formats:** reading CRAM 3.0 and 3.1, every profile samtools writes
+//!   (fast, normal, small, archive), BAM and SAM; writing CRAM 3.1 and 3.0
+//!   ([`write`](mod@write)).
 //! - **Block codecs:** raw, gzip (zlib-rs), bzip2 (libbz2-rs-sys), rANS 4x8
 //!   ([`rans`]), rANS Nx16 ([`rans_nx16`]), the adaptive arithmetic coder
 //!   ([`arith`]), the quality codec ([`fqzcomp`]) and the name tokeniser

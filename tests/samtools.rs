@@ -215,14 +215,18 @@ fn cram_written_by_mmst_reads_back() {
         } else {
             any_records(&data(src), &Want::all())
         };
+        // both versions, and 3.1 at a level that tries every codec
+        for (minor, level) in [(0u8, 5u32), (1, 5), (1, 9)] {
+        let o = mmst::write::Options { minor, level };
         let mut file = Vec::new();
-        let mut w = mmst::write::Writer::new(&mut file, &header).expect("writer");
+        let mut w = mmst::write::Writer::with_options(&mut file, &header, &o).expect("writer");
         // several containers, so record numbering and the index are exercised
         for chunk in recs.chunks(100) {
-            w.write(mmst::write::encode(chunk, &header, Some(&fasta), 5).expect("encode")).expect("write");
+            w.write(mmst::write::encode(chunk, &header, Some(&fasta), &o).expect("encode")).expect("write");
         }
         let index = w.finish().expect("finish");
-        let path = std::env::temp_dir().join(format!("mmst_test_{}_{src}.cram", std::process::id()));
+        assert_eq!(&file[4..6], &[3, minor]);
+        let path = std::env::temp_dir().join(format!("mmst_test_{}_{minor}_{level}_{src}.cram", std::process::id()));
         std::fs::write(&path, &file).expect("save");
         let mut r = mmst::open_cram(&path).expect("open");
         let h2 = r.header.clone();
@@ -239,5 +243,6 @@ fn cram_written_by_mmst_reads_back() {
         same(&sam_lines(&h2, &back), &expected_records("expected.sam"), src);
         assert_eq!(index.to_text(), mmst::index::build(&path).expect("index").to_text(), "{src} index");
         std::fs::remove_file(&path).ok();
+        }
     }
 }

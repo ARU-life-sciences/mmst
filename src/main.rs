@@ -13,7 +13,8 @@ Files may be CRAM, BAM or SAM (plain or gzip) unless .cram is required.
 
   mmst view FILE.cram [REGION...] [-T REF.fa] [-h|-H] [-f FLAGS] [-F FLAGS] [-q MAPQ] [-n N] [-j THREADS]
                                        SAM, as samtools view (-h with header, -H header only);
-                                       -o OUT.cram [--write-index] [-l 5] writes CRAM 3.0 instead;
+                                       -o OUT.cram [--write-index] [-l 5] [--cram-version 3.1|3.0]
+                                       writes CRAM instead (3.1 by default, as samtools 1.22+);
                                        regions (chr, chr:from-to, *) through FILE.cram.crai
   mmst flagstat FILE.cram [-j THREADS] counts by flag, as samtools flagstat
   mmst idxstats FILE.cram [-j THREADS] mapped/unmapped per reference, as samtools idxstats
@@ -44,7 +45,8 @@ fn main() {
     }
     let cmd = args[0].as_str();
     // the first argument that is neither an option nor an option's value
-    const WITH_VALUE: [&str; 14] = ["-T", "-n", "-j", "-q", "-c", "-w", "-Q", "-F", "-f", "-o", "-1", "-2", "-0", "-l"];
+    const WITH_VALUE: [&str; 15] =
+        ["-T", "-n", "-j", "-q", "-c", "-w", "-Q", "-F", "-f", "-o", "-1", "-2", "-0", "-l", "--cram-version"];
     let positional: Vec<&String> = (1..args.len())
         .filter(|&i| {
             let prev = args[i - 1].as_str();
@@ -74,6 +76,11 @@ fn main() {
                 out: opt("-o").map(String::from),
                 write_index: flag("--write-index"),
                 level: opt("-l").map(|n| n.parse().unwrap_or_else(|_| die("bad -l"))).unwrap_or(5),
+                minor: match opt("--cram-version") {
+                    None | Some("3.1") => 1,
+                    Some("3.0") => 0,
+                    Some(v) => die(&format!("--cram-version {v}: 3.1 or 3.0")),
+                },
                 require: opt("-f").map(parse_flags).unwrap_or(0),
                 exclude: opt("-F").map(parse_flags).unwrap_or(0),
                 min_mapq: opt("-q").map(|n| n.parse().unwrap_or_else(|_| die("bad -q"))).unwrap_or(0),
@@ -136,6 +143,8 @@ struct ViewOpts {
     out: Option<String>,
     write_index: bool,
     level: u32,
+    /// CRAM minor version written (3.1 or 3.0)
+    minor: u8,
     require: u16,
     exclude: u16,
     min_mapq: u8,
@@ -145,7 +154,7 @@ struct ViewOpts {
     limit: u64,
 }
 
-/// Converts any input to CRAM 3.0, encoding containers on all threads.
+/// Converts any input to CRAM, encoding containers on all threads.
 fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
     use mmst::Source;
     let t0 = std::time::Instant::now();
@@ -155,24 +164,41 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
     let reference = fasta.as_ref().map(|f| f as &dyn mmst::Reference);
     let prefix = std::path::Path::new(file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let ctx = mmst::Context { header: Some(&header), reference, name_prefix: &prefix, ..Default::default() };
-    let mut w = mmst::write::Writer::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?), &header)?;
+    let wo = mmst::write::Options { minor: o.minor, level: o.level };
+    let mut w = mmst::write::Writer::with_options(BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?), &header, &wo)?;
     let filtered = o.require != 0 || o.exclude != 0 || o.min_mapq != 0;
-    let mut err = None;
+    let want = Want::all();
+    let keep = |recs: &[mmst::Record]| -> Vec<mmst::Record> { recs.iter().filter(|r| o.keep(r)).cloned().collect() };
+    // the first records teach the encoder which codecs suit each block
+    let mut enc = mmst::write::Encoder::new(wo);
     let mut n = 0u64;
+    let mut first = mmst::Records::new();
+    while let Some(chunk) = r.next_chunk(&want)? {
+        first.clear();
+        mmst::AnyReader::decode(&chunk, &want, &ctx, &mut first)?;
+        let recs = if filtered { keep(&first) } else { first.to_vec() };
+        if !recs.is_empty() {
+            w.write(enc.learn(&recs, &header, reference)?)?;
+            n += recs.len() as u64;
+            break;
+        }
+    }
+    let enc = enc;
+    let mut err = None;
     mmst::par::for_each_container_with(
         &mut r,
         4 * rayon::current_num_threads(),
-        &Want::all(),
+        &want,
         &ctx,
         |_, recs| {
             if filtered {
-                let keep: Vec<mmst::Record> = recs.iter().filter(|r| o.keep(r)).cloned().collect();
-                mmst::write::encode(&keep, &header, reference, o.level).map(|e| (e, keep.len()))
+                let kept = keep(recs);
+                enc.encode(&kept, &header, reference).map(|e| (e, kept.len()))
             } else {
-                mmst::write::encode(recs, &header, reference, o.level).map(|e| (e, recs.len()))
+                enc.encode(recs, &header, reference).map(|e| (e, recs.len()))
             }
         },
-        |(enc, k)| match w.write(enc) {
+        |(e, k)| match w.write(e) {
             Ok(()) => {
                 n += k as u64;
                 true
