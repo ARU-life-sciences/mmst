@@ -99,6 +99,7 @@
 //! ```
 
 pub mod arith;
+pub mod bam;
 pub mod bgzf;
 pub mod block;
 pub mod cram;
@@ -114,11 +115,14 @@ pub mod rans;
 pub mod rans_nx16;
 pub mod reference;
 pub mod sam;
+pub mod source;
 pub mod stats;
 pub mod tok3;
+pub mod write;
 
 pub use cram::{Context, Reader, Record, Records, SamHeader, Tag, Want};
 pub use reference::{Fasta, Reference};
+pub use source::{AnyReader, Source};
 pub use error::{Error, Result};
 
 use std::fs::File;
@@ -129,6 +133,23 @@ use std::path::Path;
 pub fn open_cram(path: impl AsRef<Path>) -> Result<Reader<BufReader<File>>> {
     // small, so container data (usually larger) is read straight into place
     Ok(Reader::new(BufReader::with_capacity(128 << 10, File::open(path)?))?.seekable())
+}
+
+/// Opens a CRAM, BAM or SAM file (plain or gzip), whichever it holds.
+pub fn open(path: impl AsRef<Path>) -> Result<AnyReader> {
+    let path = path.as_ref();
+    Ok(match source::detect(path)? {
+        "cram" => AnyReader::Cram(open_cram(path)?),
+        "bam" => AnyReader::Bam(bam::Reader::new(BufReader::with_capacity(1 << 20, File::open(path)?))?),
+        kind => {
+            let r: Box<dyn std::io::BufRead + Send> = if kind == "sam.gz" {
+                Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(File::open(path)?)))
+            } else {
+                Box::new(BufReader::with_capacity(1 << 20, File::open(path)?))
+            };
+            AnyReader::Sam(sam::Reader::new(r)?)
+        }
+    })
 }
 
 // compile the README's examples as doctests

@@ -811,7 +811,7 @@ impl Records {
     }
 
     /// The next record, reset.
-    fn push(&mut self) -> &mut Record {
+    pub(crate) fn push(&mut self) -> &mut Record {
         if self.n == self.recs.len() {
             self.recs.push(Record { mapq: 255, mate_ref: -1, next_frag: -1, read_group: -1, ..Default::default() });
         } else {
@@ -893,6 +893,13 @@ pub fn aux_value_len(ty: u8, v: &[u8]) -> Option<usize> {
 /// Iterator over a record's tags.
 #[derive(Clone)]
 pub struct Tags<'a>(&'a [u8]);
+
+impl<'a> Tags<'a> {
+    /// The tags of a BAM-layout buffer.
+    pub fn new(aux: &'a [u8]) -> Self {
+        Tags(aux)
+    }
+}
 
 impl<'a> Iterator for Tags<'a> {
     type Item = Tag<'a>;

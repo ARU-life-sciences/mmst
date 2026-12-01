@@ -1,70 +1,64 @@
-//! Parallel record processing: a reader thread stays a couple of batches
-//! of containers ahead, containers are decoded and processed on rayon's
-//! pool, and results come back in file order.
+//! Parallel record processing over any [`Source`] (CRAM containers, BAM
+//! or SAM chunks): a reader thread stays ahead, chunks are decoded and
+//! processed on rayon's pool, and results come back in file order or as
+//! they finish.
 
-use crate::cram::{Container, Context, Reader, Record, Records, Want, decode_slice_into};
+use crate::cram::{Context, Record, Records, Want};
+use crate::source::Source;
 use std::cell::RefCell;
 
 thread_local! {
     static BUF: RefCell<Records> = RefCell::new(Records::new());
 }
 
-/// Decodes a container into this thread's record buffer and runs `per` on it.
-fn with_records<T>(c: &Container, want: &Want, ctx: &Context, per: impl FnOnce(&[Record]) -> Result<T>) -> Result<T> {
+/// Decodes a chunk into this thread's record buffer and runs `per` on it.
+fn with_records<S: Source, T>(c: &S::Chunk, want: &Want, ctx: &Context, per: impl FnOnce(&[Record]) -> Result<T>) -> Result<T> {
     BUF.with(|b| {
         let mut b = b.borrow_mut();
         b.clear();
-        if c.n_records > 0 {
-            let (ch, slices) = c.parse()?;
-            for s in &slices {
-                decode_slice_into(&ch, s, want, ctx, &mut b)?;
-            }
-        }
+        S::decode(c, want, ctx, &mut b)?;
         per(&b)
     })
 }
 use crate::error::Result;
 use rayon::prelude::*;
-use std::io::Read;
 
 /// Like [`for_each_container`] but in no particular order and without
 /// batch barriers: a reader thread feeds single containers to whichever
 /// thread is free (rayon `par_bridge`), so no core waits on the slowest
 /// container of a batch. `sink` runs on the worker threads; it returns
 /// `false` to stop early (containers already in flight still finish).
-pub fn for_each_container_unordered<R, T, F, S>(reader: &mut Reader<R>, want: &Want, per: F, sink: S) -> Result<()>
+pub fn for_each_container_unordered<Src: Source, T, F, S>(reader: &mut Src, want: &Want, per: F, sink: S) -> Result<()>
 where
-    R: Read + Send,
     T: Send,
-    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    F: Fn(&Src::Chunk, &[Record]) -> Result<T> + Sync,
     S: Fn(T) -> bool + Sync,
 {
     for_each_container_unordered_with(reader, want, &Context::default(), per, sink)
 }
 
 /// [`for_each_container_unordered`] with a header and reference for decoding.
-pub fn for_each_container_unordered_with<R, T, F, S>(
-    reader: &mut Reader<R>,
+pub fn for_each_container_unordered_with<Src: Source, T, F, S>(
+    reader: &mut Src,
     want: &Want,
     ctx: &Context,
     per: F,
     sink: S,
 ) -> Result<()>
 where
-    R: Read + Send,
     T: Send,
-    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    F: Fn(&Src::Chunk, &[Record]) -> Result<T> + Sync,
     S: Fn(T) -> bool + Sync,
 {
     use std::sync::atomic::{AtomicBool, Ordering};
     let stop = AtomicBool::new(false);
     let cap = 4 * rayon::current_num_threads().max(1);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Container>>(cap);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Src::Chunk>>(cap);
     std::thread::scope(|sc| {
         let stop_r = &stop;
         sc.spawn(move || {
             while !stop_r.load(Ordering::Relaxed) {
-                match reader.next_container_for(want) {
+                match reader.next_chunk(want) {
                     Ok(Some(c)) => {
                         if tx.send(Ok(c)).is_err() {
                             return;
@@ -83,7 +77,7 @@ where
                 return Ok(());
             }
             let c = msg?;
-            let t = with_records(&c, want, ctx, |recs| per(&c, recs))?;
+            let t = with_records::<Src, _>(&c, want, ctx, |recs| per(&c, recs))?;
             if !sink(t) {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -97,17 +91,16 @@ where
 /// Decodes `want` from every container and runs `per` on each container's
 /// records (in parallel); `sink` gets the results in file order and returns
 /// `false` to stop early (the rest of the file is then not read).
-pub fn for_each_container<R, T, F, S>(
-    reader: &mut Reader<R>,
+pub fn for_each_container<Src: Source, T, F, S>(
+    reader: &mut Src,
     batch: usize,
     want: &Want,
     per: F,
     sink: S,
 ) -> Result<()>
 where
-    R: Read + Send,
     T: Send,
-    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    F: Fn(&Src::Chunk, &[Record]) -> Result<T> + Sync,
     S: FnMut(T) -> bool,
 {
     for_each_container_with(reader, batch, want, &Context::default(), per, sink)
@@ -119,8 +112,8 @@ where
 /// file order before `sink` sees them, so no thread waits for the slowest
 /// container of a batch. At most `window` containers (at least two) are in
 /// flight between reading and `sink`, which bounds memory.
-pub fn for_each_container_with<R, T, F, S>(
-    reader: &mut Reader<R>,
+pub fn for_each_container_with<Src: Source, T, F, S>(
+    reader: &mut Src,
     window: usize,
     want: &Want,
     ctx: &Context,
@@ -128,9 +121,8 @@ pub fn for_each_container_with<R, T, F, S>(
     mut sink: S,
 ) -> Result<()>
 where
-    R: Read + Send,
     T: Send,
-    F: Fn(&Container, &[Record]) -> Result<T> + Sync,
+    F: Fn(&Src::Chunk, &[Record]) -> Result<T> + Sync,
     S: FnMut(T) -> bool,
 {
     use std::sync::mpsc::{channel, sync_channel};
@@ -140,7 +132,7 @@ where
     for _ in 0..window {
         permit_tx.send(()).expect("permits");
     }
-    let (work_tx, work_rx) = sync_channel::<(usize, Result<Container>)>(window);
+    let (work_tx, work_rx) = sync_channel::<(usize, Result<Src::Chunk>)>(window);
     let (done_tx, done_rx) = channel::<(usize, Result<T>)>();
     let per = &per;
     // `move`: returning early drops the permit sender, which stops the reader
@@ -150,7 +142,7 @@ where
                 if permit_rx.recv().is_err() {
                     return;
                 }
-                let msg = match reader.next_container_for(want) {
+                let msg = match reader.next_chunk(want) {
                     Ok(Some(c)) => Ok(c),
                     Ok(None) => return,
                     Err(e) => Err(e),
@@ -163,7 +155,7 @@ where
         });
         sc.spawn(move || {
             work_rx.into_iter().par_bridge().for_each_with(done_tx, |tx, (i, c)| {
-                let r = c.and_then(|c| with_records(&c, want, ctx, |recs| per(&c, recs)));
+                let r = c.and_then(|c| with_records::<Src, _>(&c, want, ctx, |recs| per(&c, recs)));
                 let _ = tx.send((i, r));
             });
         });

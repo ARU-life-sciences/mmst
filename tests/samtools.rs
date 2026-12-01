@@ -177,3 +177,67 @@ fn wrong_reference_is_an_error() {
     let err = decode_slice_with(&ch, &slices[0], &Want::all(), &ctx(&seqs)).expect_err("wrong reference");
     assert!(err.to_string().contains("MD5"), "{err}");
 }
+
+/// Every record of a BAM or SAM file, through the common Source trait.
+fn any_records(path: &std::path::Path, want: &Want) -> (SamHeader, Vec<Record>) {
+    use mmst::Source;
+    let mut r = mmst::open(path).expect("open");
+    let header = r.header().clone();
+    let mut out = mmst::Records::new();
+    while let Some(c) = r.next_chunk(want).expect("chunk") {
+        mmst::AnyReader::decode(&c, want, &Context::default(), &mut out).expect("decode");
+    }
+    (header, out.into_vec())
+}
+
+#[test]
+fn bam_and_sam_input_match_samtools() {
+    let want = expected_records("expected.sam");
+    for f in ["v30.bam", "expected.sam"] {
+        let (h, recs) = any_records(&data(f), &Want::all());
+        same(&sam_lines(&h, &recs), &want, f);
+    }
+}
+
+#[test]
+fn index_build_matches_samtools() {
+    let built = mmst::index::build(data("v30.cram")).expect("build");
+    let theirs = mmst::index::Crai::read(data("v30.cram.crai")).expect("read");
+    assert_eq!(built.to_text(), theirs.to_text());
+}
+
+#[test]
+fn cram_written_by_mmst_reads_back() {
+    let fasta = Fasta::open(data("ref.fa")).expect("reference");
+    for src in ["v30.cram", "v30.bam", "expected.sam"] {
+        let (header, recs) = if src.ends_with(".cram") {
+            records(src, &Want::all())
+        } else {
+            any_records(&data(src), &Want::all())
+        };
+        let mut file = Vec::new();
+        let mut w = mmst::write::Writer::new(&mut file, &header).expect("writer");
+        // several containers, so record numbering and the index are exercised
+        for chunk in recs.chunks(100) {
+            w.write(mmst::write::encode(chunk, &header, Some(&fasta), 5).expect("encode")).expect("write");
+        }
+        let index = w.finish().expect("finish");
+        let path = std::env::temp_dir().join(format!("mmst_test_{}_{src}.cram", std::process::id()));
+        std::fs::write(&path, &file).expect("save");
+        let mut r = mmst::open_cram(&path).expect("open");
+        let h2 = r.header.clone();
+        let ctx = Context { header: Some(&h2), reference: Some(&fasta), ..Default::default() };
+        let mut back = Vec::new();
+        while let Some(c) = r.next_container().expect("container") {
+            if c.n_records > 0 {
+                let (ch, slices) = c.parse().expect("parse");
+                for s in &slices {
+                    back.extend(decode_slice_with(&ch, s, &Want::all(), &ctx).expect("decode"));
+                }
+            }
+        }
+        same(&sam_lines(&h2, &back), &expected_records("expected.sam"), src);
+        assert_eq!(index.to_text(), mmst::index::build(&path).expect("index").to_text(), "{src} index");
+        std::fs::remove_file(&path).ok();
+    }
+}

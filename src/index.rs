@@ -203,3 +203,95 @@ where
     }
     Ok(())
 }
+
+impl Crai {
+    /// The index as text, one line per slice (per reference for slices
+    /// over several references), as samtools writes it.
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        for e in &self.0 {
+            s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.ref_id, e.start, e.span, e.container, e.slice, e.size));
+        }
+        s
+    }
+
+    /// Writes the index BGZF-compressed (gzip-readable), as samtools does.
+    pub fn write(&self, path: impl AsRef<Path>) -> Result<()> {
+        let mut out = Vec::new();
+        crate::bgzf::compress(self.to_text().as_bytes(), 6, &mut out);
+        out.extend_from_slice(crate::bgzf::EOF);
+        std::fs::write(path, out)?;
+        Ok(())
+    }
+}
+
+/// Builds the index of a sorted CRAM file (`samtools index` for CRAM).
+/// Slices over several references are decoded (in parallel) to find each
+/// reference's span; the rest come from the slice headers.
+pub fn build(path: impl AsRef<Path>) -> Result<Crai> {
+    let mut r = crate::open_cram(path)?;
+    let want = Want { cigar: true, ..Default::default() };
+    let mut entries = Vec::new();
+    let batch = 4 * rayon::current_num_threads().max(1);
+    loop {
+        // read a batch of containers with their file offsets
+        let mut cs = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            let at = r.inner_mut().stream_position()?;
+            // whole containers: slice sizes are those on disk
+            match r.next_container()? {
+                Some(c) => cs.push((at, c)),
+                None => break,
+            }
+        }
+        if cs.is_empty() {
+            break;
+        }
+        let done = cs.len() < batch;
+        let lines: Vec<Vec<CraiEntry>> = cs
+            .par_iter()
+            .map(|(at, c)| container_entries(*at, c, &want))
+            .collect::<Result<_>>()?;
+        entries.extend(lines.into_iter().flatten());
+        if done {
+            break;
+        }
+    }
+    Ok(Crai(entries))
+}
+
+fn container_entries(at: u64, c: &crate::cram::Container, want: &Want) -> Result<Vec<CraiEntry>> {
+    let mut out = Vec::new();
+    if c.n_records <= 0 || c.landmarks.is_empty() {
+        return Ok(out);
+    }
+    let (ch, slices) = c.parse()?;
+    for (j, s) in slices.iter().enumerate() {
+        let slice = c.landmarks[j] as u64;
+        let end = c.landmarks.get(j + 1).map_or(c.data.len() as u64, |&l| l as u64);
+        let size = end - slice;
+        let h = &s.header;
+        if h.ref_id != -2 {
+            out.push(CraiEntry { ref_id: h.ref_id, start: h.start as i64, span: h.span as i64, container: at, slice, size });
+            continue;
+        }
+        // several references: one line per run of records on a reference
+        let recs = decode_slice_with(&ch, s, want, &Context::default())?;
+        let mut cur: Option<(i32, i64, i64)> = None;
+        for r in &recs {
+            match cur.as_mut() {
+                Some((id, _, e)) if *id == r.ref_id => *e = (*e).max(r.end),
+                _ => {
+                    if let Some((id, s0, e)) = cur {
+                        out.push(CraiEntry { ref_id: id, start: s0, span: e - s0 + 1, container: at, slice, size });
+                    }
+                    cur = Some((r.ref_id, r.pos, r.end));
+                }
+            }
+        }
+        if let Some((id, s0, e)) = cur {
+            out.push(CraiEntry { ref_id: id, start: s0, span: e - s0 + 1, container: at, slice, size });
+        }
+    }
+    Ok(out)
+}

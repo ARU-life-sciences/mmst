@@ -9,8 +9,11 @@ use std::process::exit;
 const USAGE: &str = concat!("mmst ", env!("CARGO_PKG_VERSION"), ": minimal SAM/BAM/CRAM toolkit
 
 usage:
+Files may be CRAM, BAM or SAM (plain or gzip) unless .cram is required.
+
   mmst view FILE.cram [REGION...] [-T REF.fa] [-h|-H] [-f FLAGS] [-F FLAGS] [-q MAPQ] [-n N] [-j THREADS]
                                        SAM, as samtools view (-h with header, -H header only);
+                                       -o OUT.cram [--write-index] [-l 5] writes CRAM 3.0 instead;
                                        regions (chr, chr:from-to, *) through FILE.cram.crai
   mmst flagstat FILE.cram [-j THREADS] counts by flag, as samtools flagstat
   mmst idxstats FILE.cram [-j THREADS] mapped/unmapped per reference, as samtools idxstats
@@ -20,6 +23,7 @@ usage:
                                        FASTQ, as samtools fastq (/1 /2 added unless -n, or with
                                        -1/-2 unless -N); outputs ending .gz/.bgz are BGZF-compressed
                                        on all threads at level -l
+  mmst index FILE.cram [-o OUT.crai]  the CRAM index (default FILE.cram.crai), as samtools index
   mmst contacts FILE.cram [-q MAPQ] [-j THREADS] [--keep-dup] [--no-chimeric] [--summary]
                                        Hi-C contacts: ref1 pos1 ref2 pos2 (TSV)
   mmst blocks FILE.cram [-c N]         compression method and bytes per block content id
@@ -67,6 +71,9 @@ fn main() {
                 header_only: flag("-H"),
                 limit: opt("-n").map(|n| n.parse().unwrap_or_else(|_| die("bad -n"))).unwrap_or(u64::MAX),
                 regions,
+                out: opt("-o").map(String::from),
+                write_index: flag("--write-index"),
+                level: opt("-l").map(|n| n.parse().unwrap_or_else(|_| die("bad -l"))).unwrap_or(5),
                 require: opt("-f").map(parse_flags).unwrap_or(0),
                 exclude: opt("-F").map(parse_flags).unwrap_or(0),
                 min_mapq: opt("-q").map(|n| n.parse().unwrap_or_else(|_| die("bad -q"))).unwrap_or(0),
@@ -105,6 +112,14 @@ fn main() {
                 level: opt("-l").map(|n| n.parse().unwrap_or_else(|_| die("bad -l"))).unwrap_or(3),
             },
         ),
+        "index" => {
+            let t0 = std::time::Instant::now();
+            mmst::index::build(file).and_then(|c| {
+                c.write(opt("-o").map(String::from).unwrap_or_else(|| format!("{file}.crai")))?;
+                eprintln!("mmst: {} index lines in {:.1}s", c.0.len(), t0.elapsed().as_secs_f64());
+                Ok(())
+            })
+        }
         "blocks" => blocks(file, opt("-c").map(|n| n.parse().unwrap_or(usize::MAX)).unwrap_or(usize::MAX)),
         _ => die(&format!("unknown command {cmd}\n{USAGE}")),
     };
@@ -117,6 +132,10 @@ fn main() {
 
 struct ViewOpts {
     regions: Vec<String>,
+    /// write CRAM here instead of SAM to stdout
+    out: Option<String>,
+    write_index: bool,
+    level: u32,
     require: u16,
     exclude: u16,
     min_mapq: u8,
@@ -124,6 +143,55 @@ struct ViewOpts {
     header: bool,
     header_only: bool,
     limit: u64,
+}
+
+/// Converts any input to CRAM 3.0, encoding containers on all threads.
+fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
+    use mmst::Source;
+    let t0 = std::time::Instant::now();
+    let mut r = open_any(file)?;
+    let header = r.header().clone();
+    let fasta = open_ref(o.reference.as_deref())?;
+    let reference = fasta.as_ref().map(|f| f as &dyn mmst::Reference);
+    let prefix = std::path::Path::new(file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let ctx = mmst::Context { header: Some(&header), reference, name_prefix: &prefix, ..Default::default() };
+    let mut w = mmst::write::Writer::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?), &header)?;
+    let filtered = o.require != 0 || o.exclude != 0 || o.min_mapq != 0;
+    let mut err = None;
+    let mut n = 0u64;
+    mmst::par::for_each_container_with(
+        &mut r,
+        4 * rayon::current_num_threads(),
+        &Want::all(),
+        &ctx,
+        |_, recs| {
+            if filtered {
+                let keep: Vec<mmst::Record> = recs.iter().filter(|r| o.keep(r)).cloned().collect();
+                mmst::write::encode(&keep, &header, reference, o.level).map(|e| (e, keep.len()))
+            } else {
+                mmst::write::encode(recs, &header, reference, o.level).map(|e| (e, recs.len()))
+            }
+        },
+        |(enc, k)| match w.write(enc) {
+            Ok(()) => {
+                n += k as u64;
+                true
+            }
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        },
+    )?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let index = w.finish()?;
+    if o.write_index {
+        index.write(format!("{out}.crai"))?;
+    }
+    eprintln!("mmst: wrote {n} records to {out} in {:.1}s", t0.elapsed().as_secs_f64());
+    Ok(())
 }
 
 impl ViewOpts {
@@ -138,8 +206,15 @@ fn open_ref(path: Option<&str>) -> mmst::Result<Option<mmst::Fasta>> {
 }
 
 fn view(file: &str, o: &ViewOpts) -> mmst::Result<()> {
-    let mut r = open(file)?;
-    let header = r.header.clone();
+    use mmst::Source;
+    if let Some(out) = &o.out {
+        if !out.ends_with(".cram") {
+            die("-o writes CRAM (OUT.cram); SAM goes to stdout");
+        }
+        return write_cram(file, out, o);
+    }
+    let mut r = open_any(file)?;
+    let header = r.header().clone();
     let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     if o.header || o.header_only {
         w.write_all(header.text.as_bytes())?;
@@ -157,6 +232,9 @@ fn view(file: &str, o: &ViewOpts) -> mmst::Result<()> {
     };
     let want = Want::all();
     if !o.regions.is_empty() {
+        let mmst::AnyReader::Cram(r) = &mut r else {
+            die("regions need a CRAM file and its .crai index");
+        };
         let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
         let mut n = 0u64;
         for reg in &o.regions {
@@ -165,7 +243,7 @@ fn view(file: &str, o: &ViewOpts) -> mmst::Result<()> {
             };
             let mut out = Vec::new();
             let mut res = Ok(());
-            mmst::index::query(&mut r, &crai, &region, &want, &ctx, |recs| {
+            mmst::index::query(r, &crai, &region, &want, &ctx, |recs| {
                 out.clear();
                 for rec in recs.iter().filter(|r| o.keep(r)) {
                     if n >= o.limit {
@@ -238,6 +316,14 @@ fn open(file: &str) -> mmst::Result<mmst::Reader<std::io::BufReader<std::fs::Fil
     })
 }
 
+/// Opens a CRAM, BAM or SAM file.
+fn open_any(file: &str) -> mmst::Result<mmst::AnyReader> {
+    Ok(match mmst::open(file)? {
+        mmst::AnyReader::Cram(_) => mmst::AnyReader::Cram(open(file)?),
+        other => other,
+    })
+}
+
 fn parse_flags(s: &str) -> u16 {
     let v = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u16::from_str_radix(h, 16)
@@ -256,8 +342,9 @@ fn fold<T: Send + Default>(
     per: impl Fn(&[mmst::Record], &mmst::SamHeader) -> T + Sync,
     merge: impl Fn(&mut T, T) + Sync,
 ) -> mmst::Result<(T, mmst::SamHeader)> {
-    let mut r = open(file)?;
-    let header = r.header.clone();
+    use mmst::Source;
+    let mut r = open_any(file)?;
+    let header = r.header().clone();
     let fasta = open_ref(reference)?;
     let ctx = mmst::Context {
         header: Some(&header),
@@ -317,8 +404,9 @@ fn idxstats(file: &str) -> mmst::Result<()> {
 }
 
 fn depth(file: &str, window: u64, min_mapq: u8, exclude: u16) -> mmst::Result<()> {
-    let r = open(file)?;
-    let d = mmst::stats::WindowDepth::new(&r.header, window);
+    use mmst::Source;
+    let r = open_any(file)?;
+    let d = mmst::stats::WindowDepth::new(r.header(), window);
     drop(r);
     let (_, h) = fold(
         file,
@@ -376,8 +464,9 @@ impl Out {
 }
 
 fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
-    let mut r = open(file)?;
-    let header = r.header.clone();
+    use mmst::Source;
+    let mut r = open_any(file)?;
+    let header = r.header().clone();
     let fasta = open_ref(o.reference)?;
     let prefix = std::path::Path::new(file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let ctx = mmst::Context {

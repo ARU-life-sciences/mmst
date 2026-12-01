@@ -252,3 +252,209 @@ mod tests {
         }
     }
 }
+
+/// Reads SAM text (plain or gzip), chunk by chunk of whole lines; parse
+/// chunks on any thread with [`decode_chunk`].
+pub struct Reader<R: std::io::BufRead> {
+    r: R,
+    /// a partial line carried to the next chunk
+    rest: Vec<u8>,
+    eof: bool,
+    names: std::sync::Arc<std::collections::HashMap<Vec<u8>, i32>>,
+    /// The SAM header.
+    pub header: SamHeader,
+}
+
+/// Whole SAM lines, with the reference name table to parse them.
+pub struct Chunk {
+    /// The lines.
+    pub lines: Vec<u8>,
+    names: std::sync::Arc<std::collections::HashMap<Vec<u8>, i32>>,
+}
+
+impl<R: std::io::BufRead> Reader<R> {
+    /// Reads the header (the leading `@` lines).
+    pub fn new(mut r: R) -> crate::Result<Self> {
+        let mut text = String::new();
+        let mut rest = Vec::new();
+        loop {
+            let buf = r.fill_buf()?;
+            if buf.first() != Some(&b'@') {
+                break;
+            }
+            let mut line = Vec::new();
+            r.read_until(b'\n', &mut line)?;
+            text.push_str(&String::from_utf8_lossy(&line));
+            if !line.ends_with(b"\n") {
+                text.push('\n');
+            }
+        }
+        let header = SamHeader::parse(&text);
+        let names = header.refs.iter().enumerate().map(|(i, (n, _))| (n.as_bytes().to_vec(), i as i32)).collect();
+        rest.clear();
+        Ok(Self { r, rest, eof: false, names: std::sync::Arc::new(names), header })
+    }
+
+    /// The next chunk of whole lines (about 4 MiB), or None at the end.
+    pub fn next_chunk(&mut self) -> crate::Result<Option<Chunk>> {
+        if self.eof && self.rest.is_empty() {
+            return Ok(None);
+        }
+        let mut buf = std::mem::take(&mut self.rest);
+        let want = 4 << 20;
+        while buf.len() < want && !self.eof {
+            let at = buf.len();
+            buf.resize(want.max(at + 65536), 0);
+            let n = self.r.read(&mut buf[at..])?;
+            buf.truncate(at + n);
+            if n == 0 {
+                self.eof = true;
+            }
+        }
+        let cut = if self.eof { buf.len() } else { buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1) };
+        self.rest = buf.split_off(cut);
+        if buf.is_empty() && self.eof {
+            return Ok(None);
+        }
+        Ok(Some(Chunk { lines: buf, names: std::sync::Arc::clone(&self.names) }))
+    }
+}
+
+fn bad_line(line: &[u8]) -> crate::Error {
+    crate::Error::Format(format!("bad SAM line: {}", String::from_utf8_lossy(&line[..line.len().min(200)])))
+}
+
+fn parse_num<T: std::str::FromStr>(s: &[u8], line: &[u8]) -> crate::Result<T> {
+    std::str::from_utf8(s).ok().and_then(|x| x.parse().ok()).ok_or_else(|| bad_line(line))
+}
+
+/// Parses the lines of a chunk into `out`.
+pub fn decode_chunk(chunk: &Chunk, want: &crate::Want, out: &mut crate::Records) -> crate::Result<()> {
+    let keep_tags = want.all_tags || !want.tags.is_empty();
+    for line in chunk.lines.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line[0] == b'@' {
+            continue;
+        }
+        let mut f = line.split(|&b| b == b'\t');
+        let mut next = || f.next().ok_or_else(|| bad_line(line));
+        let (qname, flag, rname, pos, mapq, cig) = (next()?, next()?, next()?, next()?, next()?, next()?);
+        let (rnext, pnext, tlen, seq, qual) = (next()?, next()?, next()?, next()?, next()?);
+        let r = out.push();
+        let id = |n: &[u8]| -> crate::Result<i32> {
+            if n == b"*" { Ok(-1) } else { chunk.names.get(n).copied().ok_or_else(|| bad_line(line)) }
+        };
+        r.flag = parse_num(flag, line)?;
+        r.ref_id = id(rname)?;
+        r.pos = parse_num(pos, line)?;
+        r.mapq = parse_num(mapq, line)?;
+        r.mate_ref = if rnext == b"=" { r.ref_id } else { id(rnext)? };
+        r.mate_pos = parse_num(pnext, line)?;
+        r.tlen = parse_num(tlen, line)?;
+        if want.names && qname != b"*" {
+            r.name.extend_from_slice(qname);
+        }
+        if cig != b"*" {
+            let mut n = 0u32;
+            for &c in cig {
+                if c.is_ascii_digit() {
+                    n = n * 10 + (c - b'0') as u32;
+                } else {
+                    let op = cigar::LETTERS.iter().position(|&l| l == c).ok_or_else(|| bad_line(line))? as u32;
+                    r.cigar.push(n << 4 | op);
+                    n = 0;
+                }
+            }
+        }
+        r.end = if r.flag & 4 == 0 && !r.cigar.is_empty() { r.pos + r.ref_len() - 1 } else { r.pos };
+        if !(want.cigar || want.seq || want.tlen) {
+            r.cigar.clear();
+        }
+        if want.seq && seq != b"*" {
+            r.seq.extend(seq.iter().map(|b| b.to_ascii_uppercase()));
+        }
+        if want.qual && qual != b"*" {
+            r.qual.extend(qual.iter().map(|q| q.wrapping_sub(33)));
+        }
+        if keep_tags {
+            for t in f {
+                if t.len() < 5 || t[2] != b':' || t[4] != b':' {
+                    return Err(bad_line(line));
+                }
+                let name = [t[0], t[1]];
+                if want.all_tags || want.tags.contains(&name) {
+                    push_tag(&mut r.aux, name, t[3], &t[5..]).ok_or_else(|| bad_line(line))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends a SAM text tag to a BAM-layout buffer (integers in the
+/// smallest type, as htslib).
+fn push_tag(aux: &mut Vec<u8>, name: [u8; 2], ty: u8, v: &[u8]) -> Option<()> {
+    let s = std::str::from_utf8(v).ok()?;
+    aux.extend_from_slice(&name);
+    match ty {
+        b'A' => {
+            aux.push(b'A');
+            aux.push(*v.first()?);
+        }
+        b'i' => {
+            let x: i64 = s.parse().ok()?;
+            if x < 0 {
+                if x >= -128 {
+                    aux.push(b'c');
+                    aux.push(x as i8 as u8);
+                } else if x >= -32768 {
+                    aux.push(b's');
+                    aux.extend_from_slice(&(x as i16).to_le_bytes());
+                } else {
+                    aux.push(b'i');
+                    aux.extend_from_slice(&(x as i32).to_le_bytes());
+                }
+            } else if x <= 255 {
+                aux.push(b'C');
+                aux.push(x as u8);
+            } else if x <= 65535 {
+                aux.push(b'S');
+                aux.extend_from_slice(&(x as u16).to_le_bytes());
+            } else {
+                aux.push(b'I');
+                aux.extend_from_slice(&(x as u32).to_le_bytes());
+            }
+        }
+        b'f' => {
+            aux.push(b'f');
+            aux.extend_from_slice(&s.parse::<f32>().ok()?.to_le_bytes());
+        }
+        b'Z' | b'H' => {
+            aux.push(ty);
+            aux.extend_from_slice(v);
+            aux.push(0);
+        }
+        b'B' => {
+            let mut it = s.split(',');
+            let sub = it.next()?.as_bytes().first().copied()?;
+            let vals: Vec<&str> = it.collect();
+            aux.push(b'B');
+            aux.push(sub);
+            aux.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            for x in vals {
+                match sub {
+                    b'c' => aux.push(x.parse::<i8>().ok()? as u8),
+                    b'C' => aux.push(x.parse::<u8>().ok()?),
+                    b's' => aux.extend_from_slice(&x.parse::<i16>().ok()?.to_le_bytes()),
+                    b'S' => aux.extend_from_slice(&x.parse::<u16>().ok()?.to_le_bytes()),
+                    b'i' => aux.extend_from_slice(&x.parse::<i32>().ok()?.to_le_bytes()),
+                    b'I' => aux.extend_from_slice(&x.parse::<u32>().ok()?.to_le_bytes()),
+                    b'f' => aux.extend_from_slice(&x.parse::<f32>().ok()?.to_le_bytes()),
+                    _ => return None,
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}

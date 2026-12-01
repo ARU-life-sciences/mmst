@@ -29,6 +29,28 @@ queries, and reading only the bytes a task needs.
   `decode_slice_with`, `decode_slice_into` and the `par::*_with` walkers
   take it.
 
+### BAM and SAM input, CRAM writing, indexing
+
+- `bam`: BAM reading; BGZF blocks inflated in parallel (on the reader's own
+  thread pool), chunks cut at record boundaries, records parsed on any
+  thread, long CIGARs (`CG:B:I`) restored. `sam`: SAM text, plain or gzip.
+- `source::Source`: one trait for CRAM, BAM and SAM readers; `mmst::open`
+  picks the format from the file's contents; the `par` walkers and every
+  command (`view`, `flagstat`, `idxstats`, `depth`, `fastq`) take all three.
+  On a raw ToL HiFi BAM, SAM and FASTQ output match samtools.
+- `index::build` and `mmst index` write the `.crai` exactly as samtools
+  index does (whole ToL Hi-C and PacBio indexes identical).
+- `write`: CRAM 3.0 writing. `encode` turns a batch of records into a
+  container on any thread; `Writer` writes them in order and returns the
+  index. Mapped reads are stored against the reference (with slice MD5s);
+  each data series has its own block, compressed with the smallest of
+  rANS 4x8 order 0/1 (new encoder), gzip and bzip2. Records decode exactly
+  as written, tag order included: MD/NM are dropped only when decoders
+  regenerate them identically, and `cF` stops decoders adding them to
+  reads that had none. `mmst view IN -o OUT.cram -T REF [--write-index]`.
+  On ToL Hi-C and PacBio CRAMs, samtools decodes mmst's output identically
+  to the original, and files are 5-11% smaller than samtools' CRAM 3.0.
+
 ### Output and summaries
 
 - `sam::format_record`: SAM lines as samtools prints them.
@@ -71,7 +93,8 @@ queries, and reading only the bytes a task needs.
 
 - `Record::tags` is now a method; `Record::tlen` is `i64`.
 - `Error` has a new `Reference` variant.
-- Walker closures receive `&[Record]` instead of `Vec<Record>`.
+- Walker closures receive `&[Record]` instead of `Vec<Record>`; the
+  walkers take any `Source` and pass its chunk type.
 
 ## 0.1.0 (Sphinctacanthus) - 2026-12-01
 

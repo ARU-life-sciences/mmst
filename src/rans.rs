@@ -349,3 +349,219 @@ fn o1(c: &mut Cursor, out_sz: usize) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+
+/// Scales symbol counts to frequencies summing to 4096, every present
+/// symbol at least 1.
+fn normalise_counts(c: &[u32; 256]) -> [u32; 256] {
+    let total: u64 = c.iter().map(|&x| x as u64).sum();
+    let mut f = [0u32; 256];
+    if total == 0 {
+        return f;
+    }
+    let mut sum = 0u32;
+    for s in 0..256 {
+        if c[s] > 0 {
+            f[s] = ((c[s] as u64 * TOTFREQ as u64 / total) as u32).max(1);
+            sum += f[s];
+        }
+    }
+    // put the difference on the largest symbols
+    while sum != TOTFREQ {
+        let m = (0..256).max_by_key(|&s| f[s]).expect("a symbol");
+        if sum < TOTFREQ {
+            f[m] += TOTFREQ - sum;
+            sum = TOTFREQ;
+        } else {
+            let d = (sum - TOTFREQ).min(f[m] - 1);
+            if d == 0 {
+                break; // cannot happen with at most 256 symbols
+            }
+            f[m] -= d;
+            sum -= d;
+        }
+    }
+    f
+}
+
+/// Writes one symbol table (run-length coded symbols, 1-2 byte frequencies).
+fn write_table(f: &[u32; 256], out: &mut Vec<u8>) {
+    let mut rle = 0usize;
+    for j in 0..256 {
+        if f[j] == 0 {
+            continue;
+        }
+        if rle > 0 {
+            rle -= 1;
+        } else {
+            out.push(j as u8);
+            if j > 0 && f[j - 1] > 0 {
+                let mut k = j + 1;
+                while k < 256 && f[k] > 0 {
+                    k += 1;
+                }
+                rle = k - (j + 1);
+                out.push(rle as u8);
+            }
+        }
+        if f[j] < 128 {
+            out.push(f[j] as u8);
+        } else {
+            out.push(0x80 | (f[j] >> 8) as u8);
+            out.push(f[j] as u8);
+        }
+    }
+    out.push(0);
+}
+
+/// Encoder state: renormalisation bytes are pushed in reverse.
+struct Enc {
+    rev: Vec<u8>,
+}
+
+impl Enc {
+    #[inline]
+    fn put(&mut self, x: &mut u32, freq: u32, start: u32) {
+        let x_max = freq << 19; // ((RANS_L >> 12) << 8) * freq
+        while *x >= x_max {
+            self.rev.push(*x as u8);
+            *x >>= 8;
+        }
+        *x = ((*x / freq) << TF_SHIFT) + (*x % freq) + start;
+    }
+
+    /// Flushes states 3..0 and returns the forward stream.
+    fn finish(mut self, r: [u32; 4]) -> Vec<u8> {
+        for x in r.iter().rev() {
+            for k in (0..4).rev() {
+                self.rev.push((x >> (8 * k)) as u8);
+            }
+        }
+        self.rev.reverse();
+        self.rev
+    }
+}
+
+fn cumulative(f: &[u32; 256]) -> [u32; 256] {
+    let mut c = [0u32; 256];
+    let mut x = 0;
+    for s in 0..256 {
+        c[s] = x;
+        x += f[s];
+    }
+    c
+}
+
+/// Encodes `data` as a rANS 4x8 stream of order 0 or 1.
+pub fn encode_4x8(data: &[u8], order: u8) -> Vec<u8> {
+    let n = data.len();
+    let mut body = Vec::with_capacity(n / 2 + 1024);
+    let mut e = Enc { rev: Vec::with_capacity(n / 2 + 64) };
+    let mut r = [RANS_L; 4];
+    if order == 0 {
+        let mut c = [0u32; 256];
+        data.iter().for_each(|&b| c[b as usize] += 1);
+        if n == 0 {
+            c[0] = 1; // decoders need a table with a symbol
+        }
+        let f = normalise_counts(&c);
+        let cf = cumulative(&f);
+        write_table(&f, &mut body);
+        let end = n & !3;
+        // the last n % 4 symbols go to states 0.. and are decoded last
+        for j in (0..n - end).rev() {
+            let s = data[end + j] as usize;
+            e.put(&mut r[j], f[s], cf[s]);
+        }
+        for i in (0..end / 4).rev() {
+            for j in (0..4).rev() {
+                let s = data[4 * i + j] as usize;
+                e.put(&mut r[j], f[s], cf[s]);
+            }
+        }
+    } else {
+        let q = n >> 2;
+        // quarter j is state j's stream; the remainder continues quarter 3
+        let ctx = |p: usize| -> usize {
+            let quarter_start = if p >= 4 * q { 3 * q } else { (p / q.max(1)) * q };
+            if p == quarter_start || (q == 0 && p == 0) { 0 } else { data[p - 1] as usize }
+        };
+        let mut c = vec![[0u32; 256]; 256];
+        for p in 0..n {
+            c[ctx(p)][data[p] as usize] += 1;
+        }
+        if n == 0 {
+            c[0][0] = 1;
+        }
+        let f: Vec<[u32; 256]> = c.iter().map(normalise_counts).collect();
+        let cf: Vec<[u32; 256]> = f.iter().map(cumulative).collect();
+        // context tables, run-length coded like symbols
+        let present: Vec<bool> = c.iter().map(|row| row.iter().any(|&x| x > 0)).collect();
+        let mut rle = 0usize;
+        for i in 0..256 {
+            if !present[i] {
+                continue;
+            }
+            if rle > 0 {
+                rle -= 1;
+            } else {
+                body.push(i as u8);
+                if i > 0 && present[i - 1] {
+                    let mut k = i + 1;
+                    while k < 256 && present[k] {
+                        k += 1;
+                    }
+                    rle = k - (i + 1);
+                    body.push(rle as u8);
+                }
+            }
+            write_table(&f[i], &mut body);
+        }
+        body.push(0);
+        for p in (4 * q..n).rev() {
+            let (x, s) = (ctx(p), data[p] as usize);
+            e.put(&mut r[3], f[x][s], cf[x][s]);
+        }
+        for i in (0..q).rev() {
+            for j in (0..4).rev() {
+                let p = j * q + i;
+                let (x, s) = (ctx(p), data[p] as usize);
+                e.put(&mut r[j], f[x][s], cf[x][s]);
+            }
+        }
+    }
+    body.extend_from_slice(&e.finish(r));
+    let mut out = Vec::with_capacity(body.len() + 9);
+    out.push(order);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[cfg(test)]
+mod enc_tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut x = 12345u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut cases: Vec<Vec<u8>> = vec![vec![], vec![7], vec![1, 2], b"ACGTNACGT".to_vec(), vec![0; 1000], (0..=255).collect()];
+        for n in [3usize, 4, 5, 63, 1000, 100_001] {
+            cases.push((0..n).map(|_| b"FF:,F#"[(rnd() % 6) as usize]).collect());
+            cases.push((0..n).map(|_| (rnd() % 256) as u8).collect());
+        }
+        for d in &cases {
+            for order in [0, 1] {
+                let enc = encode_4x8(d, order);
+                assert_eq!(&decode_4x8(&enc).unwrap(), d, "order {order}, {} bytes", d.len());
+                assert_eq!(&decode_4x8_reference(&enc).unwrap(), d, "reference, order {order}");
+            }
+        }
+    }
+}

@@ -152,6 +152,35 @@ pub fn put_itf8(out: &mut Vec<u8>, v: i32) {
     }
 }
 
+/// Appends `v` as LTF8.
+pub fn put_ltf8(out: &mut Vec<u8>, v: i64) {
+    let u = v as u64;
+    if u < 0x80 {
+        out.push(u as u8);
+    } else if u < 0x4000 {
+        out.extend_from_slice(&[0x80 | (u >> 8) as u8, u as u8]);
+    } else if u < 0x20_0000 {
+        out.extend_from_slice(&[0xC0 | (u >> 16) as u8, (u >> 8) as u8, u as u8]);
+    } else if u < 0x1000_0000 {
+        out.extend_from_slice(&[0xE0 | (u >> 24) as u8, (u >> 16) as u8, (u >> 8) as u8, u as u8]);
+    } else if u < 0x8_0000_0000 {
+        out.push(0xF0 | (u >> 32) as u8);
+        out.extend_from_slice(&(u as u32).to_be_bytes());
+    } else if u < 0x400_0000_0000 {
+        out.push(0xF8 | (u >> 40) as u8);
+        out.extend_from_slice(&u.to_be_bytes()[3..]);
+    } else if u < 0x2_0000_0000_0000 {
+        out.push(0xFC | (u >> 48) as u8);
+        out.extend_from_slice(&u.to_be_bytes()[2..]);
+    } else if u < 0x100_0000_0000_0000 {
+        out.push(0xFE);
+        out.extend_from_slice(&u.to_be_bytes()[1..]);
+    } else {
+        out.push(0xFF);
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +208,15 @@ mod tests {
             let mut p = Vec::new();
             put_itf8(&mut p, v);
             assert_eq!(p, b, "{v}");
+        }
+    }
+
+    #[test]
+    fn ltf8_round_trip() {
+        for v in [0i64, 1, 127, 128, 16383, 16384, 1 << 21, (1 << 28) - 1, 1 << 28, 1 << 35, 1 << 42, 1 << 49, 1 << 56, i64::MAX, -1] {
+            let mut b = Vec::new();
+            put_ltf8(&mut b, v);
+            assert_eq!(Cursor::new(&b).ltf8().unwrap(), v, "{v}");
         }
     }
 

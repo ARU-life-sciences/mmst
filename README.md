@@ -1,6 +1,6 @@
 # mmst
 
-A minimal SAM/BAM/CRAM toolkit in pure Rust that decodes only the fields you need.
+A minimal SAM/BAM/CRAM toolkit in pure Rust that decodes only the fields you need. It reads CRAM, BAM and SAM, and writes CRAM.
 
 CRAM is columnar: each field (flags, positions, mapping quality, names, bases, qualities, tags) is its own data series, usually in its own compressed block. mmst decodes the series you ask for, plus those it cannot skip (series in the shared core bit stream, and series sharing a block with a wanted one, as htslib's `cram_dependent_data_series`). Blocks nothing reads are never decompressed, and for files they are not even read from disk: `mmst flagstat` reads about 4% of a Hi-C CRAM.
 
@@ -15,7 +15,9 @@ cargo install mmst    # the mmst command
 
 | Command | Output, as samtools gives it |
 |---|---|
-| `mmst view FILE.cram [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai` |
+| `mmst view FILE [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai` |
+| `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5]` | CRAM 3.0 (`samtools view -C`), from CRAM, BAM or SAM |
+| `mmst index FILE.cram [-o OUT.crai]` | `samtools index` |
 | `mmst flagstat FILE.cram` | `samtools flagstat` |
 | `mmst idxstats FILE.cram` | `samtools idxstats` |
 | `mmst depth FILE.cram [-w 10000] [-Q MAPQ] [-F 0x704]` | aligned bases and mean depth per window (BED; sums as `samtools bedcov -j`) |
@@ -23,7 +25,7 @@ cargo install mmst    # the mmst command
 | `mmst contacts FILE.cram [-q 10] [--keep-dup] [--no-chimeric] [--summary]` | Hi-C contacts: `ref1 pos1 ref2 pos2` |
 | `mmst blocks FILE.cram [-c N]` | compression method and bytes per block content ID |
 
-`-j` sets threads (all cores by default). Mapped reads need the reference (`-T`) for their bases; a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
+Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `blocks` need CRAM. `-j` sets threads (all cores by default). Mapped reads need the reference (`-T`) for their bases; a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
 
 ## Library
 
@@ -69,6 +71,9 @@ The library also provides:
 - **`index`:** `.crai` region queries.
 - **`stats`:** flagstat, idxstats, window depth and FASTQ.
 - **`bgzf`:** BGZF compression in independent blocks, for compressing output on many threads.
+- **`open`, `Source`:** CRAM, BAM and SAM readers behind one trait; the walkers and commands take any of them.
+- **`write`:** CRAM 3.0 writing, encoding containers on any thread.
+- **`index::build`:** the `.crai` of a CRAM file.
 - **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files.
 - **`Records`:** reusable storage, so decoding reuses buffers instead of allocating.
 
@@ -76,13 +81,13 @@ The library also provides:
 
 | | |
 |---|---|
-| Formats | CRAM 3.0 and 3.1: every samtools profile (fast, normal, small, archive) |
+| Formats | reading CRAM 3.0 and 3.1 (every samtools profile: fast, normal, small, archive), BAM, SAM; writing CRAM 3.0 |
 | Block codecs | raw, gzip, bzip2, rANS 4x8, rANS Nx16, arith, fqzcomp, tok3 (not lzma) |
 | Encodings | all CRAM 3.0 encodings |
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Backends are pure Rust: zlib-rs and libbz2-rs-sys. Not yet supported: BAM and SAM input, and writing CRAM.
+Backends are pure Rust: zlib-rs and libbz2-rs-sys. Writing is CRAM 3.0; BAM output and BAM indexes (`.bai`/`.csi`) are not supported.
 
 ## Validation
 
@@ -91,7 +96,9 @@ Backends are pure Rust: zlib-rs and libbz2-rs-sys. Not yet supported: BAM and SA
 - **ToL Hi-C CRAMs:** 1.59M records from four pipeline generations, and a crumble-processed file.
 - **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.
 - **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
-- **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs.
+- **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
+- **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM.
+- **CRAM written by mmst:** samtools decodes it exactly as the input decodes, for the test data and the four ToL Hi-C subsets (5-7% smaller than samtools' CRAM 3.0), a PacBio subset with multi-reference slices and reads without bases (11% smaller), and raw HiFi records.
 
 ## Speed
 
