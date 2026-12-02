@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 (Plukenetia) - 2026-12-02
 
 A friendlier library, help pages, and Hi-C from BAM.
 
