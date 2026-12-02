@@ -226,66 +226,8 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
         minor: o.minor,
         level: o.level,
     };
-    let mut w = mmst::write::Writer::with_options(
-        BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?),
-        &header,
-        &wo,
-    )?;
-    let filtered = o.require != 0 || o.exclude != 0 || o.min_mapq != 0;
-    let want = Want::all();
-    let keep = |recs: &[mmst::Record]| -> Vec<mmst::Record> {
-        recs.iter().filter(|r| o.keep(r)).cloned().collect()
-    };
-    // the first records teach the encoder which codecs suit each block
-    let mut enc = mmst::write::Encoder::new(wo);
-    let mut n = 0u64;
-    let mut first = mmst::Records::new();
-    while let Some(chunk) = r.next_chunk(&want)? {
-        first.clear();
-        mmst::AnyReader::decode(&chunk, &want, &ctx, &mut first)?;
-        let recs = if filtered {
-            keep(&first)
-        } else {
-            first.to_vec()
-        };
-        if !recs.is_empty() {
-            w.write(enc.learn(&recs, &header, reference)?)?;
-            n += recs.len() as u64;
-            break;
-        }
-    }
-    let enc = enc;
-    let mut err = None;
-    mmst::par::for_each_container_with(
-        &mut r,
-        4 * rayon::current_num_threads(),
-        &want,
-        &ctx,
-        |_, recs| {
-            if filtered {
-                let kept = keep(recs);
-                enc.encode(&kept, &header, reference)
-                    .map(|e| (e, kept.len()))
-            } else {
-                enc.encode(recs, &header, reference)
-                    .map(|e| (e, recs.len()))
-            }
-        },
-        |(e, k)| match w.write(e) {
-            Ok(()) => {
-                n += k as u64;
-                true
-            }
-            Err(e) => {
-                err = Some(e);
-                false
-            }
-        },
-    )?;
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let index = w.finish()?;
+    let out_file = BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?);
+    let (n, index) = mmst::write::convert_with(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec))?;
     if o.write_index {
         index.write(format!("{out}.crai"))?;
     }

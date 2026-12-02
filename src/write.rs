@@ -1107,3 +1107,92 @@ impl<W: Write> Writer<W> {
         Ok(Crai(self.index))
     }
 }
+
+/// Converts any input (CRAM, BAM or SAM: a [`crate::Source`]) to CRAM:
+/// chunks are decoded and encoded on rayon's pool, the encoder learns its
+/// codecs from the first chunk ([`Encoder`]), and containers are written in
+/// order. `ctx` gives the header, the reference (needed for mapped reads)
+/// and the name prefix; `keep` filters records. Returns how many records
+/// were written and the index ([`crate::index::Crai::write`] saves it as
+/// `OUT.cram.crai`). The output is the same for any number of threads.
+pub fn convert_with<S, W, K>(input: &mut S, ctx: &crate::Context, out: W, o: &Options, keep: K) -> Result<(u64, crate::index::Crai)>
+where
+    S: crate::Source,
+    W: Write,
+    K: Fn(&Record) -> bool + Sync,
+{
+    let header = input.header().clone();
+    let reference = ctx.reference;
+    let want = crate::Want::all();
+    let mut w = Writer::with_options(out, &header, o)?;
+    let kept = |recs: &[Record]| -> Option<Vec<Record>> {
+        if recs.iter().all(&keep) { None } else { Some(recs.iter().filter(|r| keep(r)).cloned().collect()) }
+    };
+    // the first records teach the encoder which codecs suit each block
+    let mut enc = Encoder::new(*o);
+    let mut n = 0u64;
+    let mut first = crate::Records::new();
+    while let Some(chunk) = input.next_chunk(&want)? {
+        first.clear();
+        S::decode(&chunk, &want, ctx, &mut first)?;
+        let sub = kept(&first);
+        let recs: &[Record] = sub.as_deref().unwrap_or(&first);
+        if !recs.is_empty() {
+            w.write(enc.learn(recs, &header, reference)?)?;
+            n += recs.len() as u64;
+            break;
+        }
+    }
+    let enc = enc;
+    let mut err = None;
+    crate::par::for_each_container_with(
+        input,
+        4 * rayon::current_num_threads(),
+        &want,
+        ctx,
+        |_, recs| {
+            let sub = kept(recs);
+            let recs: &[Record] = sub.as_deref().unwrap_or(recs);
+            enc.encode(recs, &header, reference).map(|e| (e, recs.len()))
+        },
+        |(e, k)| match w.write(e) {
+            Ok(()) => {
+                n += k as u64;
+                true
+            }
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        },
+    )?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok((n, w.finish()?))
+}
+
+/// Converts a file of any format to a CRAM file (CRAM 3.1 by default; see
+/// [`Options`]), keeping every record. Mapped reads need the reference.
+///
+/// ```no_run
+/// let fasta = mmst::Fasta::open("ref.fa.gz")?;
+/// let (n, index) = mmst::write::convert("aln.bam", "aln.cram", Some(&fasta), &Default::default())?;
+/// index.write("aln.cram.crai")?;
+/// println!("{n} records");
+/// # Ok::<(), mmst::Error>(())
+/// ```
+pub fn convert(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+    reference: Option<&dyn Reference>,
+    o: &Options,
+) -> Result<(u64, crate::index::Crai)> {
+    use crate::Source;
+    let mut r = crate::open(input.as_ref())?;
+    let header = r.header().clone();
+    let prefix = input.as_ref().file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let ctx = crate::Context { header: Some(&header), reference, name_prefix: &prefix, ..Default::default() };
+    let out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(output)?);
+    convert_with(&mut r, &ctx, out, o, |_| true)
+}

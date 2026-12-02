@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (unreleased)
 
+A friendlier library, help pages, and Hi-C from BAM.
+
+- `Source::records` and `records_with`: records one at a time from any
+  input, as an iterator. `par::for_each_record`: the simple parallel walk.
+- `Record` flag helpers (`is_reverse`, `is_primary`, `is_read1`,
+  `is_duplicate` and the rest) and `ref_name` / `mate_ref_name`.
+- `write::convert` (a file to CRAM in one call) and `convert_with` (any
+  `Source`, a `Context` and a record filter); `mmst view -o` uses it.
+- `Context` now requires the reference by default: wanting the bases of
+  mapped reads from a CRAM without one is `Error::Reference`, not `=`
+  bases. `require_reference: false` restores `=`.
+- Crate docs rewritten around `open` and `records`, with a cookbook (SAM,
+  parallel counting, regions, CRAM, FASTQ, Hi-C); they no longer claim
+  BAM, SAM and CRAM writing are missing.
 - Help: `mmst help COMMAND` or `mmst COMMAND --help` for every command
   (options, defaults, output columns, examples), `mmst help performance`,
   and `mmst --version`. `mmst COMMAND` without a file prints its help.

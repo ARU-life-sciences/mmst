@@ -264,3 +264,65 @@ fn contacts_from_bam_match_cram() {
         assert_eq!(x, y, "{f}");
     }
 }
+
+#[test]
+fn record_iterator_matches_samtools() {
+    use mmst::Source;
+    let want = expected_records("expected.sam");
+    for f in ["v30.bam", "expected.sam"] {
+        let mut r = mmst::open(data(f)).expect("open");
+        let h = r.header().clone();
+        let recs: Vec<Record> = r.records(&Want::all()).collect::<mmst::Result<_>>().expect("records");
+        same(&sam_lines(&h, &recs), &want, f);
+    }
+    // CRAM: the bases of mapped reads need the reference
+    let fasta = Fasta::open(data("ref.fa")).expect("reference");
+    let mut r = mmst::open(data("v30.cram")).expect("open");
+    let h = r.header().clone();
+    let ctx = Context { header: Some(&h), reference: Some(&fasta), name_prefix: "v30.cram", ..Default::default() };
+    let recs: Vec<Record> = r.records_with(&Want::all(), ctx).collect::<mmst::Result<_>>().expect("records");
+    same(&sam_lines(&h, &recs), &want, "v30.cram");
+    let mut r = mmst::open(data("v30.cram")).expect("open");
+    let err = r.records(&Want::all()).find_map(|x| x.err());
+    assert!(matches!(err, Some(mmst::Error::Reference(_))), "{err:?}");
+    // ... unless '=' bases are asked for
+    let mut r = mmst::open(data("v30.cram")).expect("open");
+    let ctx = Context { require_reference: false, ..Default::default() };
+    assert!(r.records_with(&Want::all(), ctx).all(|x| x.is_ok()));
+}
+
+#[test]
+fn flag_helpers() {
+    let (h, recs) = any_records(&data("v30.bam"), &Want::all());
+    for r in &recs {
+        assert_eq!(r.is_reverse(), r.flag & 0x10 != 0);
+        assert_eq!(r.is_primary(), r.flag & 0x900 == 0);
+        assert_eq!(r.is_mapped(), !r.is_unmapped());
+        assert_eq!(r.ref_name(&h).is_some(), r.ref_id >= 0);
+    }
+    assert!(recs.iter().any(|r| r.is_read2()) && recs.iter().any(|r| r.is_supplementary()));
+}
+
+#[test]
+fn convert_round_trip_and_parallel_count() {
+    use mmst::Source;
+    let fasta = Fasta::open(data("ref.fa")).expect("reference");
+    let path = std::env::temp_dir().join(format!("mmst_convert_{}.cram", std::process::id()));
+    let (n, index) = mmst::write::convert(data("v30.bam"), &path, Some(&fasta), &Default::default()).expect("convert");
+    let want = expected_records("expected.sam");
+    assert_eq!(n as usize, want.len());
+    assert_eq!(index.to_text(), mmst::index::build(&path).expect("index").to_text());
+    let mut r = mmst::open(&path).expect("open");
+    let h = r.header().clone();
+    let ctx = Context { header: Some(&h), reference: Some(&fasta), ..Default::default() };
+    let recs: Vec<Record> = r.records_with(&Want::all(), ctx).collect::<mmst::Result<_>>().expect("records");
+    same(&sam_lines(&h, &recs), &want, "converted");
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let mut r = mmst::open(&path).expect("open");
+    mmst::par::for_each_record(&mut r, &Want::default(), &Context::default(), |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })
+    .expect("walk");
+    assert_eq!(count.into_inner(), want.len());
+    std::fs::remove_file(&path).ok();
+}

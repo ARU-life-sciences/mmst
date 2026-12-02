@@ -31,52 +31,43 @@ Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `bl
 
 ## Library
 
-Decode the fields you need:
+Open any file, say which fields you want, iterate:
 
 ```rust,no_run
-use mmst::{Want, cram::decode_slice};
+use mmst::{Source, Want};
 
-let mut r = mmst::open_cram("sample.cram")?;
-let want = Want { mapq: true, mate: true, tags: vec![*b"SA"], ..Default::default() };
-// reads only the blocks `want` needs
-while let Some(c) = r.next_container_for(&want)? {
-    let (ch, slices) = c.parse()?;
-    for s in &slices {
-        for rec in decode_slice(&ch, s, &want)? {
-            let chrom = r.header.refs.get(rec.ref_id.max(0) as usize).map(|x| x.0.as_str());
-            println!("{chrom:?} {} {} {:?}", rec.pos, rec.mapq, rec.tag_str(b"SA"));
-        }
+let mut r = mmst::open("aln.bam")?; // CRAM, BAM or SAM, by content
+let header = r.header().clone();
+let want = Want { mapq: true, ..Default::default() }; // flags and positions always come
+for rec in r.records(&want) {
+    let rec = rec?;
+    if rec.is_primary() && rec.is_mapped() && rec.mapq >= 30 {
+        println!("{}\t{}", rec.ref_name(&header).unwrap_or("*"), rec.pos);
     }
 }
 # Ok::<(), mmst::Error>(())
 ```
 
-Everything, in parallel, as SAM. Mapped reads need the reference:
+Mapped reads' bases in CRAM need the reference (`records_with` and a `Context`; without it, decoding them is an error). Convert anything to CRAM in one call:
 
 ```rust,no_run
-use mmst::{Context, Fasta, Want};
-
-let mut r = mmst::open_cram("aln.cram")?;
-let header = r.header.clone();
-let fasta = Fasta::open("ref.fa.gz")?;
-let ctx = Context { header: Some(&header), reference: Some(&fasta), name_prefix: "aln.cram", ..Default::default() };
-mmst::par::for_each_container_with(&mut r, 16, &Want::all(), &ctx, |_, recs| {
-    let mut sam = Vec::new();
-    recs.iter().for_each(|rec| mmst::sam::format_record(&mut sam, rec, &header));
-    Ok(sam)
-}, |sam| { print!("{}", String::from_utf8_lossy(&sam)); true })?;
+let fasta = mmst::Fasta::open("ref.fa.gz")?;
+let (n, index) = mmst::write::convert("aln.bam", "aln.cram", Some(&fasta), &Default::default())?;
+index.write("aln.cram.crai")?;
 # Ok::<(), mmst::Error>(())
 ```
 
+The [crate docs](https://docs.rs/mmst) have a cookbook: whole records as SAM, counting on all threads, regions, CRAM, FASTQ and Hi-C contacts.
+
 The library also provides:
-- **`par`:** walkers that decode containers on rayon's pool with a reader thread ahead, in file order or in any order.
+- **`par`:** walkers that decode containers on rayon's pool with a reader thread ahead, in file order or in any order; `for_each_record` for the simple case.
 - **`index`:** `.crai` region queries.
 - **`stats`:** flagstat, idxstats, window depth and FASTQ.
 - **`bgzf`:** BGZF compression in independent blocks, for compressing output on many threads.
 - **`open`, `Source`:** CRAM, BAM and SAM readers behind one trait; the walkers and commands take any of them.
-- **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container.
+- **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container; `convert` does a whole file.
 - **`index::build`:** the `.crai` of a CRAM file.
-- **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files.
+- **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files (`contacts_any` for BAM and SAM).
 - **`Records`:** reusable storage, so decoding reuses buffers instead of allocating.
 
 ## Supports

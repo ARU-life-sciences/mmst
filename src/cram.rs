@@ -654,9 +654,10 @@ pub struct Want {
     pub names: bool,
     /// CIGAR and alignment end.
     pub cigar: bool,
-    /// Bases. Mapped reads need a reference in the [`Context`] (or one
-    /// embedded in the file); without one, bases matching the reference
-    /// come out as `=`.
+    /// Bases. Mapped reads in CRAM need a reference in the [`Context`] (or
+    /// one embedded in the file); without one, decoding is an
+    /// [`Error::Reference`], or with [`Context::require_reference`] false,
+    /// bases matching the reference come out as `=`.
     pub seq: bool,
     /// Base qualities.
     pub qual: bool,
@@ -688,7 +689,11 @@ impl Want {
 
 /// What decoding needs besides the slice: the SAM header (reference names
 /// and lengths) and a reference for the bases of mapped reads.
-#[derive(Clone, Copy, Default)]
+///
+/// By default a missing reference is an error when mapped reads' bases are
+/// wanted from a CRAM file that does not embed it; set `require_reference`
+/// to false to get `=` for bases matching the reference instead.
+#[derive(Clone, Copy)]
 pub struct Context<'a> {
     /// The file's SAM header; needed with a reference.
     pub header: Option<&'a SamHeader>,
@@ -703,8 +708,14 @@ pub struct Context<'a> {
     pub skip_md5: bool,
     /// Make a missing reference an error ([`Error::Reference`]) when mapped
     /// reads' bases are wanted and the file does not embed it, instead of
-    /// giving `=` for bases that match the reference.
+    /// giving `=` for bases that match the reference (default: true).
     pub require_reference: bool,
+}
+
+impl Default for Context<'_> {
+    fn default() -> Self {
+        Context { header: None, reference: None, name_prefix: "", skip_md5: false, require_reference: true }
+    }
 }
 
 /// A decoded record, holding only what was asked for.
@@ -768,6 +779,88 @@ impl Record {
     }
 
     /// The kept tags, in order.
+    /// Paired in sequencing (flag 0x1).
+    pub fn is_paired(&self) -> bool {
+        self.flag & 0x1 != 0
+    }
+
+    /// Both mates aligned properly (0x2).
+    pub fn is_proper_pair(&self) -> bool {
+        self.flag & 0x2 != 0
+    }
+
+    /// Unmapped (0x4).
+    pub fn is_unmapped(&self) -> bool {
+        self.flag & 0x4 != 0
+    }
+
+    /// Mapped (not 0x4).
+    pub fn is_mapped(&self) -> bool {
+        self.flag & 0x4 == 0
+    }
+
+    /// The mate is unmapped (0x8).
+    pub fn is_mate_unmapped(&self) -> bool {
+        self.flag & 0x8 != 0
+    }
+
+    /// On the reverse strand (0x10).
+    pub fn is_reverse(&self) -> bool {
+        self.flag & 0x10 != 0
+    }
+
+    /// The mate is on the reverse strand (0x20).
+    pub fn is_mate_reverse(&self) -> bool {
+        self.flag & 0x20 != 0
+    }
+
+    /// First read of a pair (0x40).
+    pub fn is_read1(&self) -> bool {
+        self.flag & 0x40 != 0
+    }
+
+    /// Second read of a pair (0x80).
+    pub fn is_read2(&self) -> bool {
+        self.flag & 0x80 != 0
+    }
+
+    /// Secondary alignment (0x100).
+    pub fn is_secondary(&self) -> bool {
+        self.flag & 0x100 != 0
+    }
+
+    /// Failed quality checks (0x200).
+    pub fn is_qc_fail(&self) -> bool {
+        self.flag & 0x200 != 0
+    }
+
+    /// PCR or optical duplicate (0x400).
+    pub fn is_duplicate(&self) -> bool {
+        self.flag & 0x400 != 0
+    }
+
+    /// Supplementary alignment (0x800).
+    pub fn is_supplementary(&self) -> bool {
+        self.flag & 0x800 != 0
+    }
+
+    /// Neither secondary nor supplementary: each read once.
+    pub fn is_primary(&self) -> bool {
+        self.flag & 0x900 == 0
+    }
+
+    /// Name of the reference sequence the record is on (None: unplaced).
+    pub fn ref_name<'h>(&self, header: &'h SamHeader) -> Option<&'h str> {
+        header.refs.get(usize::try_from(self.ref_id).ok()?).map(|x| x.0.as_str())
+    }
+
+    /// Name of the mate's reference sequence (None: unplaced or unknown).
+    pub fn mate_ref_name<'h>(&self, header: &'h SamHeader) -> Option<&'h str> {
+        header.refs.get(usize::try_from(self.mate_ref).ok()?).map(|x| x.0.as_str())
+    }
+
+    /// Iterates over the tags (needs them decoded: [`Want::tags`] or
+    /// [`Want::all_tags`]).
     pub fn tags(&self) -> Tags<'_> {
         Tags(&self.aux)
     }
@@ -1121,8 +1214,9 @@ struct Xref {
     has_name: bool,
 }
 
-/// Decodes the records of one slice (no reference: mapped bases come out
-/// as `=`; see [`decode_slice_with`]).
+/// Decodes the records of one slice with no reference: wanting the bases of
+/// mapped reads is an error unless the file embeds the reference (see
+/// [`decode_slice_with`] and [`Context`]).
 pub fn decode_slice(ch: &CompressionHeader, slice: &Slice, want: &Want) -> Result<Vec<Record>> {
     decode_slice_with(ch, slice, want, &Context::default())
 }
@@ -1185,7 +1279,7 @@ pub fn decode_slice_into(ch: &CompressionHeader, slice: &Slice, want: &Want, ctx
             if ctx.require_reference {
                 let name = ctx.header.and_then(|h| h.refs.get(id as usize)).map_or("?", |x| x.0.as_str());
                 return Err(Error::Reference(format!(
-                    "the bases of reads mapped to {name} are stored against the reference, which the file does not include: give it with -T REF.fa"
+                    "the bases of reads mapped to {name} are stored against the reference, which the file does not include: give the reference (Context::reference and Context::header; -T REF.fa on the command line), or set Context::require_reference to false for '=' bases"
                 )));
             }
             return Ok(None);

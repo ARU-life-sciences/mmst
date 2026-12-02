@@ -18,6 +18,82 @@ pub trait Source: Send {
     fn next_chunk(&mut self, want: &Want) -> Result<Option<Self::Chunk>>;
     /// Decodes a chunk's records into `out` (appending).
     fn decode(chunk: &Self::Chunk, want: &Want, ctx: &Context, out: &mut Records) -> Result<()>;
+
+    /// The records one at a time, in file order, decoding what `want` asks
+    /// for (on this thread; for speed see [`crate::par`]). Without a
+    /// reference: for mapped reads' bases from CRAM use
+    /// [`records_with`](Source::records_with).
+    ///
+    /// ```no_run
+    /// use mmst::{Source, Want};
+    /// let mut r = mmst::open("aln.bam")?;
+    /// let want = Want { mapq: true, ..Default::default() };
+    /// let mut n = 0;
+    /// for rec in r.records(&want) {
+    ///     let rec = rec?;
+    ///     n += usize::from(rec.is_primary() && rec.is_mapped() && rec.mapq >= 30);
+    /// }
+    /// # Ok::<(), mmst::Error>(())
+    /// ```
+    fn records(&mut self, want: &Want) -> RecordIter<'_, Self>
+    where
+        Self: Sized,
+    {
+        self.records_with(want, Context::default())
+    }
+
+    /// [`records`](Source::records) with a [`Context`]: the header and a
+    /// reference, for the bases of mapped reads in CRAM.
+    fn records_with<'a>(&'a mut self, want: &Want, ctx: Context<'a>) -> RecordIter<'a, Self>
+    where
+        Self: Sized,
+    {
+        RecordIter { src: self, want: want.clone(), ctx, buf: Records::new(), at: 0, done: false }
+    }
+}
+
+/// Records one at a time, from [`Source::records`].
+pub struct RecordIter<'a, S: Source> {
+    src: &'a mut S,
+    want: Want,
+    ctx: Context<'a>,
+    buf: Records,
+    at: usize,
+    done: bool,
+}
+
+impl<S: Source> Iterator for RecordIter<'_, S> {
+    type Item = Result<crate::Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.at < self.buf.len() {
+                let r = std::mem::take(&mut self.buf[self.at]);
+                self.at += 1;
+                return Some(Ok(r));
+            }
+            if self.done {
+                return None;
+            }
+            self.buf.clear();
+            self.at = 0;
+            let step = self.src.next_chunk(&self.want).and_then(|c| match c {
+                Some(c) => S::decode(&c, &self.want, &self.ctx, &mut self.buf).map(|_| true),
+                None => Ok(false),
+            });
+            match step {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.done = true;
+                    return None;
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
 }
 
 impl<R: Read + Send> Source for crate::cram::Reader<R> {

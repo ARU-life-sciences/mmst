@@ -1,94 +1,125 @@
 #![warn(missing_docs)]
 //! A minimal SAM/BAM/CRAM toolkit that decodes only the fields you need.
 //!
-//! CRAM stores each field (flags, positions, mapping quality, names, bases,
-//! qualities, tags) as its own data series, usually in its own compressed
-//! block. mmst decodes the series asked for in a [`Want`]. It also decodes
-//! those it cannot skip: series in the shared core bit stream, and series
-//! sharing a block with a wanted one. Blocks nothing reads are never
-//! decompressed, and when the file can seek they are not even read from
-//! disk ([`Reader::next_container_for`]). Counting flags in a Hi-C CRAM
-//! reads about 4% of the file.
+//! mmst reads CRAM (3.0 and 3.1, every profile samtools writes), BAM and
+//! SAM (plain or gzip), and writes CRAM (3.1 or 3.0). Decoded in full,
+//! records are identical to samtools': names, CIGAR, bases, qualities,
+//! tags, MD/NM and template lengths.
 //!
-//! Decoding everything gives records identical to samtools': names, CIGAR,
-//! bases (rebuilt from a [`Reference`] for mapped reads), qualities, tags,
-//! MD and NM regenerated as htslib does, and template lengths of attached
-//! mates.
+//! CRAM stores each field (flags, positions, mapping quality, names,
+//! bases, qualities, tags) as its own data series, usually in its own
+//! compressed block. mmst decodes the series asked for in a [`Want`], plus
+//! those it cannot skip, and never decompresses the rest; when the file can
+//! seek, it does not even read them from disk. Counting flags in a Hi-C
+//! CRAM reads about 4% of the file. BAM and SAM store whole records, so
+//! there every byte is read, but unwanted fields are still not parsed.
 //!
-//! Supported:
-//! - **Formats:** reading CRAM 3.0 and 3.1, every profile samtools writes
-//!   (fast, normal, small, archive), BAM and SAM; writing CRAM 3.1 and 3.0
-//!   ([`write`](mod@write)).
-//! - **Block codecs:** raw, gzip (zlib-rs), bzip2 (libbz2-rs-sys), rANS 4x8
-//!   ([`rans`]), rANS Nx16 ([`rans_nx16`]), the adaptive arithmetic coder
-//!   ([`arith`]), the quality codec ([`fqzcomp`]) and the name tokeniser
-//!   ([`tok3`]). Not lzma, which samtools does not use by default.
-//! - **Encodings:** all CRAM 3.0 encodings ([`encoding`]).
-//! - **References:** plain or BGZF FASTA with a `.fai`, any FASTA loaded
-//!   into memory ([`reference`](mod@reference)), or references embedded in the file.
-//! - **Index:** region queries through a `.crai` ([`index`]).
-//! - **Output and summaries:** SAM ([`sam`]); flagstat, idxstats, window
-//!   coverage and FASTQ as samtools gives them ([`stats`]).
+//! # Quick start
 //!
-//! Not yet: BAM and SAM input, and writing CRAM.
-//!
-//! # Reading records
+//! [`open`] any file, say which fields you want, and iterate. Flags,
+//! reference IDs and positions always come; everything else is off until
+//! asked for (or [`Want::all`]).
 //!
 //! ```no_run
-//! use mmst::{Want, cram::decode_slice};
+//! use mmst::{Source, Want};
 //!
-//! let mut r = mmst::open_cram("sample.cram")?;
-//! let want = Want { mapq: true, mate: true, tags: vec![*b"SA"], ..Default::default() };
-//! while let Some(c) = r.next_container_for(&want)? {
-//!     let (ch, slices) = c.parse()?;
-//!     for s in &slices {
-//!         for rec in decode_slice(&ch, s, &want)? {
-//!             println!("{} {} {} {:?}", rec.ref_id, rec.pos, rec.mapq, rec.tag_str(b"SA"));
-//!         }
+//! let mut r = mmst::open("aln.bam")?; // CRAM, BAM or SAM, by content
+//! let header = r.header().clone();
+//! let want = Want { mapq: true, ..Default::default() };
+//! for rec in r.records(&want) {
+//!     let rec = rec?;
+//!     if rec.is_primary() && rec.is_mapped() && rec.mapq >= 30 {
+//!         println!("{}\t{}", rec.ref_name(&header).unwrap_or("*"), rec.pos);
 //!     }
 //! }
 //! # Ok::<(), mmst::Error>(())
 //! ```
 //!
-//! [`Record`] positions are 1-based; `ref_id` indexes [`SamHeader::refs`].
-//! [`cram::decode_slice_into`] decodes into reusable [`Records`] storage
-//! instead of new vectors.
+//! [`Record`] positions are 1-based (0: unplaced); `ref_id` indexes
+//! [`SamHeader::refs`] (-1: none); tags are read with
+//! [`Record::tag`], [`Record::tag_int`] and [`Record::tag_str`]; flags with
+//! [`Record::is_reverse`], [`Record::is_primary`] and the like.
 //!
-//! # Whole records, as SAM
+//! # Cookbook
 //!
-//! Bases of mapped reads need the reference, through a [`Context`]:
+//! **Whole records, as SAM.** CRAM stores the bases of mapped reads as
+//! differences from the reference, so give it in a [`Context`] (or get
+//! [`Error::Reference`]):
 //!
 //! ```no_run
-//! use mmst::{Context, Fasta, Want};
+//! use mmst::{Context, Fasta, Source, Want};
 //!
-//! let mut r = mmst::open_cram("aln.cram")?;
-//! let header = r.header.clone();
-//! let fasta = Fasta::open("ref.fa.gz")?; // with ref.fa.gz.fai (and .gzi)
-//! let ctx = Context { header: Some(&header), reference: Some(&fasta), name_prefix: "aln.cram", ..Default::default() };
-//! let want = Want::all();
+//! let fasta = Fasta::open("ref.fa.gz")?; // plain or BGZF with .fai (and .gzi)
+//! let mut r = mmst::open("aln.cram")?;
+//! let header = r.header().clone();
+//! let ctx = Context { header: Some(&header), reference: Some(&fasta), ..Default::default() };
 //! let mut out = Vec::new();
-//! mmst::par::for_each_container_with(&mut r, 16, &want, &ctx, |_, recs| {
-//!     let mut sam = Vec::new();
-//!     for rec in recs {
-//!         mmst::sam::format_record(&mut sam, rec, &header);
-//!     }
-//!     Ok(sam)
-//! }, |sam| { out.extend_from_slice(&sam); true })?;
+//! for rec in r.records_with(&Want::all(), ctx) {
+//!     mmst::sam::format_record(&mut out, &rec?, &header);
+//! }
 //! # Ok::<(), mmst::Error>(())
 //! ```
 //!
-//! # In parallel
+//! **Counting on all threads**: [`par::for_each_record`], or samtools'
+//! summaries ready-made in [`stats`]:
 //!
-//! Containers are independent.
-//! - [`par::for_each_container`] keeps a reader thread ahead, decodes and
-//!   processes containers on rayon's pool, and hands back results in file
-//!   order.
-//! - [`par::for_each_container_unordered`] drops the ordering and the batch
-//!   barriers, for when order does not matter.
-//! - The `_with` variants take a [`Context`] (header and reference).
-//! - [`hic::contacts`] streams Hi-C contacts. Paired files give read pairs
-//!   (counted once, filtered on duplicates and MAPQ). Read-1-only files
-//!   give chimeric `SA:Z` alignments.
+//! ```no_run
+//! use std::sync::Mutex;
+//! use mmst::stats::Flagstat;
+//!
+//! let mut r = mmst::open("aln.cram")?;
+//! let total = Mutex::new(Flagstat::default());
+//! mmst::par::for_each_container_unordered(&mut r, &Flagstat::want(), |_, recs| {
+//!     let mut f = Flagstat::default();
+//!     recs.iter().for_each(|rec| f.add(rec));
+//!     Ok(f)
+//! }, |f| { total.lock().unwrap().merge(&f); true })?;
+//! total.into_inner().unwrap().write(&mut std::io::stdout())?;
+//! # Ok::<(), mmst::Error>(())
+//! ```
+//!
+//! **A region**, through the `.crai` index ([`index::build`] makes one):
+//!
+//! ```no_run
+//! use mmst::index::{Crai, Region, query};
+//!
+//! let mut r = mmst::open_cram("aln.cram")?;
+//! let crai = Crai::read("aln.cram.crai")?;
+//! let region = Region::parse("chr2:1,000,000-1,100,000", &r.header).expect("known sequence");
+//! let want = mmst::Want { mapq: true, ..Default::default() };
+//! query(&mut r, &crai, &region, &want, &Default::default(), |recs| {
+//!     println!("{} records", recs.len());
+//!     true // false stops
+//! })?;
+//! # Ok::<(), mmst::Error>(())
+//! ```
+//!
+//! **To CRAM** (3.1 by default; mapped reads need the reference):
+//!
+//! ```no_run
+//! let fasta = mmst::Fasta::open("ref.fa.gz")?;
+//! let (n, index) = mmst::write::convert("aln.bam", "aln.cram", Some(&fasta), &Default::default())?;
+//! index.write("aln.cram.crai")?;
+//! # Ok::<(), mmst::Error>(())
+//! ```
+//!
+//! **FASTQ**, as samtools fastq (reverse-strand reads reverse-complemented):
+//!
+//! ```no_run
+//! use mmst::Source;
+//!
+//! let mut r = mmst::open("hifi.bam")?;
+//! let mut out = Vec::new();
+//! for rec in r.records(&mmst::stats::fastq_want()) {
+//!     let rec = rec?;
+//!     if rec.is_primary() {
+//!         mmst::stats::format_fastq(&mut out, &rec, false);
+//!     }
+//! }
+//! # Ok::<(), mmst::Error>(())
+//! ```
+//!
+//! **Hi-C contacts**, from read pairs or chimeric `SA:Z` alignments:
 //!
 //! ```no_run
 //! let mut r = mmst::open_cram("hic.cram")?;
@@ -98,6 +129,38 @@
 //! println!("{n} contacts from {} records", stats.records);
 //! # Ok::<(), mmst::Error>(())
 //! ```
+//!
+//! # Speed
+//!
+//! - [`Source::records`] decodes on the calling thread. For whole files use
+//!   the [`par`] walkers: a reader thread runs ahead while rayon's pool
+//!   decodes containers (in file order, or in any order without barriers).
+//! - Ask only for what you need: bases and qualities are most of a file.
+//! - [`Records`] storage and the `_into` decoders reuse buffers across
+//!   containers instead of allocating.
+//! - Writing CRAM: [`write::Encoder`] learns each block's codecs from the
+//!   first container; [`write::convert`] does it all on every thread.
+//!
+//! # Supported
+//!
+//! - **Formats:** reading CRAM 3.0 and 3.1, every profile samtools writes
+//!   (fast, normal, small, archive), BAM and SAM; writing CRAM 3.1 and 3.0
+//!   ([`write`](mod@write)).
+//! - **Block codecs:** raw, gzip (zlib-rs), bzip2 (libbz2-rs-sys), rANS 4x8
+//!   ([`rans`]), rANS Nx16 ([`rans_nx16`]), the adaptive arithmetic coder
+//!   ([`arith`]), the quality codec ([`fqzcomp`]) and the name tokeniser
+//!   ([`tok3`]). Not lzma, which samtools does not use by default.
+//! - **Encodings:** all CRAM 3.0 encodings ([`encoding`]).
+//! - **References:** plain or BGZF FASTA with a `.fai`, any FASTA loaded
+//!   into memory ([`reference`](mod@reference)), references embedded in
+//!   the file, or your own [`Reference`].
+//! - **Index:** building and querying `.crai` ([`index`]).
+//! - **Output and summaries:** SAM ([`sam`]); flagstat, idxstats, window
+//!   coverage and FASTQ as samtools gives them ([`stats`]).
+//!
+//! The containers, slices and codecs underneath are public too
+//! ([`Reader::next_container_for`], [`cram::decode_slice_into`]), for when
+//! the walkers do not fit.
 
 pub mod arith;
 pub mod bam;
@@ -123,7 +186,7 @@ pub mod write;
 
 pub use cram::{Context, Reader, Record, Records, SamHeader, Tag, Want};
 pub use reference::{Fasta, Reference};
-pub use source::{AnyReader, Source};
+pub use source::{AnyReader, RecordIter, Source};
 pub use error::{Error, Result};
 
 use std::fs::File;

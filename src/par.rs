@@ -23,6 +23,40 @@ fn with_records<S: Source, T>(c: &S::Chunk, want: &Want, ctx: &Context, per: imp
 use crate::error::Result;
 use rayon::prelude::*;
 
+/// Calls `f` on every record, decoding chunks on rayon's pool in no
+/// particular order: the simplest parallel walk, for counting or filtering
+/// into shared state (atomics, a `Mutex`). For results in file order use
+/// [`for_each_container_with`].
+///
+/// ```no_run
+/// use std::sync::atomic::{AtomicU64, Ordering};
+/// let mut r = mmst::open("aln.cram")?;
+/// let want = mmst::Want { mapq: true, ..Default::default() };
+/// let n = AtomicU64::new(0);
+/// mmst::par::for_each_record(&mut r, &want, &Default::default(), |rec| {
+///     if rec.is_primary() && rec.mapq >= 30 {
+///         n.fetch_add(1, Ordering::Relaxed);
+///     }
+/// })?;
+/// println!("{}", n.into_inner());
+/// # Ok::<(), mmst::Error>(())
+/// ```
+pub fn for_each_record<Src: Source, F>(reader: &mut Src, want: &Want, ctx: &Context, f: F) -> Result<()>
+where
+    F: Fn(&Record) + Sync,
+{
+    for_each_container_unordered_with(
+        reader,
+        want,
+        ctx,
+        |_, recs| {
+            recs.iter().for_each(&f);
+            Ok(())
+        },
+        |_| true,
+    )
+}
+
 /// Like [`for_each_container`] but in no particular order and without
 /// batch barriers: a reader thread feeds single containers to whichever
 /// thread is free (rayon `par_bridge`), so no core waits on the slowest
