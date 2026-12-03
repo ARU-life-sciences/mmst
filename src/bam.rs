@@ -1,16 +1,41 @@
-//! BAM reading. BGZF blocks are inflated on all threads and cut into
-//! chunks of whole records, which [`decode_chunk`] parses (on any thread)
-//! into the same [`Record`](crate::Record)s CRAM gives, decoding only what [`Want`]
-//! asks for. BAM already stores tags in the layout
-//! [`Record::aux`](crate::Record::aux) uses.
+//! BAM reading. The compressed file is read in batches of BGZF blocks;
+//! several batches inflate at once on all threads while the next is read,
+//! and each is cut into chunks of whole records, which [`decode_chunk`]
+//! parses (on any thread) into the same [`Record`](crate::Record)s CRAM
+//! gives, decoding only what [`Want`] asks for. BAM already stores tags in
+//! the layout [`Record::aux`](crate::Record::aux) uses.
 
 use crate::cram::{Context, Records, SamHeader, Want};
 use crate::error::{Error, Result, fmt_err};
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::io::Read;
+use std::mem::MaybeUninit;
+use std::sync::mpsc;
 
-/// Compressed bytes read per batch of BGZF blocks (inflated in parallel).
+/// Compressed bytes read per batch of BGZF blocks.
 const BATCH: usize = 4 << 20;
+
+/// Batches inflating at once, so that reading the file, inflating and
+/// decoding records overlap.
+const IN_FLIGHT: usize = 4;
+
+/// The largest block BGZF allows, compressed or not.
+const MAX_BLOCK: usize = 1 << 16;
+
+/// Compressed bytes, and the range of each whole BGZF block in them.
+type Batch = (Vec<u8>, Vec<(usize, usize)>);
+
+/// A batch, inflated.
+struct Inflated {
+    data: Vec<u8>,
+    /// for each block: where it starts in `data`, and where the records
+    /// walked from there (as if one began there) stop; blocks whose walk
+    /// finds no whole record are left out
+    scanned: Vec<(usize, usize)>,
+    /// the compressed bytes' buffer, to reuse
+    raw: Vec<u8>,
+}
 
 /// Reads a BAM file chunk by chunk.
 pub struct Reader<R: Read> {
@@ -19,8 +44,17 @@ pub struct Reader<R: Read> {
     /// may all be waiting on this reader (inflating on the global pool from
     /// the walker's reader thread would then never finish)
     pool: rayon::ThreadPool,
-    /// decompressed bytes not yet handed out (a record may span blocks)
+    /// compressed bytes read after the last whole block
+    raw: Vec<u8>,
+    /// buffers for compressed batches, to reuse
+    spare: Vec<Vec<u8>>,
+    /// compressed bytes per batch
+    batch: usize,
+    /// batches being inflated, oldest first
+    inflating: VecDeque<mpsc::Receiver<Result<Inflated>>>,
+    /// decompressed bytes not yet handed out (a record may span batches)
     pending: Vec<u8>,
+    /// the compressed input is all read
     eof: bool,
     /// The SAM header (text, and the reference list BAM stores).
     pub header: SamHeader,
@@ -28,6 +62,18 @@ pub struct Reader<R: Read> {
 
 /// Whole BAM records, still in their binary form.
 pub struct Chunk(pub Vec<u8>);
+
+/// The length of the BGZF block whose 18-byte header starts `h`.
+fn block_len(h: &[u8]) -> Result<usize> {
+    if h[0] != 0x1f || h[1] != 0x8b || h[3] & 4 == 0 || &h[12..14] != b"BC" {
+        return fmt_err("not BGZF (is this a BAM file?)");
+    }
+    let n = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
+    if n < 18 + 8 {
+        return fmt_err("BGZF block too short");
+    }
+    Ok(n)
+}
 
 /// One BGZF block, still compressed, or None at the end of the input.
 fn read_block<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>> {
@@ -40,21 +86,116 @@ fn read_block<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>> {
             k => got += k,
         }
     }
-    if h[0] != 0x1f || h[1] != 0x8b || h[3] & 4 == 0 || &h[12..14] != b"BC" {
-        return fmt_err("not BGZF (is this a BAM file?)");
-    }
-    let bsize = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
-    let mut b = vec![0u8; bsize];
+    let mut b = vec![0u8; block_len(&h)?];
     b[..18].copy_from_slice(&h);
     r.read_exact(&mut b[18..])?;
     Ok(Some(b))
 }
 
-fn inflate(block: &[u8]) -> Result<Vec<u8>> {
-    let isize = u32::from_le_bytes(block[block.len() - 4..].try_into().expect("4 bytes")) as usize;
-    let mut out = Vec::with_capacity(isize);
-    flate2::read::GzDecoder::new(block).read_to_end(&mut out)?;
-    Ok(out)
+/// The bytes a whole block inflates to (its ISIZE field).
+fn inflated_len(block: &[u8]) -> Result<usize> {
+    let n = u32::from_le_bytes(block[block.len() - 4..].try_into().expect("4 bytes")) as usize;
+    if n > MAX_BLOCK {
+        return fmt_err("BGZF block claims more than 64 KiB");
+    }
+    Ok(n)
+}
+
+/// Inflates a whole block into `out`, which is exactly its ISIZE long,
+/// checks its CRC and returns the bytes. `d` is reused from block to block.
+fn inflate_into<'a>(d: &mut flate2::Decompress, block: &[u8], out: &'a mut [MaybeUninit<u8>]) -> Result<&'a [u8]> {
+    let n = block.len();
+    let xlen = u16::from_le_bytes([block[10], block[11]]) as usize;
+    if 12 + xlen + 8 > n {
+        return fmt_err("BGZF block too short");
+    }
+    let data = &block[12 + xlen..n - 8];
+    let crc = u32::from_le_bytes(block[n - 8..n - 4].try_into().expect("4 bytes"));
+    let want = out.len();
+    d.reset(false);
+    let before = d.total_out();
+    // the empty end-of-file block still has a deflate stream to check
+    let mut spare = [MaybeUninit::uninit(); 1];
+    let dest = if want == 0 { &mut spare[..] } else { &mut *out };
+    let status = d
+        .decompress_uninit(data, dest, flate2::FlushDecompress::Finish)
+        .map_err(|e| Error::Format(format!("BGZF block does not inflate: {e}")))?;
+    if status != flate2::Status::StreamEnd || (d.total_out() - before) as usize != want {
+        return fmt_err("BGZF block does not inflate to its stated size");
+    }
+    // SAFETY: the inflater wrote `want` bytes from the start of `out`
+    let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), want) };
+    let mut c = flate2::Crc::new();
+    c.update(bytes);
+    if c.sum() != crc {
+        return fmt_err("BGZF block fails its CRC check");
+    }
+    Ok(bytes)
+}
+
+/// Inflates a batch of whole blocks (`raw[s..e]` for each range) into one
+/// buffer, in order, on the current pool. Each block's records are walked
+/// as soon as it is inflated, while its bytes are in cache, as if one began
+/// at its start; [`whole_records_from`] uses the walks where that is so.
+fn inflate_batch(raw: Vec<u8>, blocks: &[(usize, usize)]) -> Result<Inflated> {
+    let sizes = blocks.iter().map(|&(s, e)| inflated_len(&raw[s..e])).collect::<Result<Vec<_>>>()?;
+    let total: usize = sizes.iter().sum();
+    let mut data = Vec::with_capacity(total);
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut rest = &mut data.spare_capacity_mut()[..total];
+    let mut at = 0;
+    for (&(s, e), &n) in blocks.iter().zip(&sizes) {
+        let (here, after) = std::mem::take(&mut rest).split_at_mut(n);
+        parts.push((&raw[s..e], here, at));
+        rest = after;
+        at += n;
+    }
+    let walks = parts
+        .into_par_iter()
+        .map_init(
+            || flate2::Decompress::new(false),
+            |d, (block, out, at)| Ok((at, at + whole_records(inflate_into(d, block, out)?))),
+        )
+        .collect::<Result<Vec<_>>>()?;
+    // SAFETY: every block filled its part in full (inflate_into checks)
+    unsafe { data.set_len(total) };
+    let scanned = walks.into_iter().filter(|&(s, e)| e > s).collect();
+    Ok(Inflated { data, scanned, raw })
+}
+
+/// The end of the last whole record in `b`.
+fn whole_records(b: &[u8]) -> usize {
+    whole_records_from(b, &[], 0)
+}
+
+/// The end of the last whole record in `b`, whose first record starts at
+/// 0. `scanned` holds each block's (start, end of its own walk), offset by
+/// `shift`: where this walk reaches a block's start, a record begins there,
+/// so the block's walk holds and is skipped over. Writers such as samtools
+/// start a block before any record that would not fit, so in their files
+/// this walk is a jump per block, not a step per record (each step is a
+/// cache miss on bytes another thread wrote).
+fn whole_records_from(b: &[u8], scanned: &[(usize, usize)], shift: usize) -> usize {
+    let mut pos = 0;
+    let mut j = 0;
+    loop {
+        while j < scanned.len() && scanned[j].0 + shift < pos {
+            j += 1;
+        }
+        if j < scanned.len() && scanned[j].0 + shift == pos {
+            pos = scanned[j].1 + shift;
+            j += 1;
+            continue;
+        }
+        if pos + 4 > b.len() {
+            return pos;
+        }
+        let bs = u32::from_le_bytes(b[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        if pos + 4 + bs > b.len() {
+            return pos;
+        }
+        pos += 4 + bs;
+    }
 }
 
 impl<R: Read> Reader<R> {
@@ -65,7 +206,17 @@ impl<R: Read> Reader<R> {
             .thread_name(|i| format!("mmst-bgzf-{i}"))
             .build()
             .map_err(|e| Error::Format(format!("thread pool: {e}")))?;
-        let mut s = Self { r, pool, pending: Vec::new(), eof: false, header: SamHeader::default() };
+        let mut s = Self {
+            r,
+            pool,
+            raw: Vec::new(),
+            spare: Vec::new(),
+            batch: BATCH,
+            inflating: VecDeque::new(),
+            pending: Vec::new(),
+            eof: false,
+            header: SamHeader::default(),
+        };
         s.fill(12)?;
         if s.pending.get(..4) != Some(b"BAM\x01") {
             return fmt_err("not a BAM file (no BAM magic)");
@@ -96,59 +247,118 @@ impl<R: Read> Reader<R> {
 
     /// Inflates blocks one at a time until `n` bytes are pending.
     fn fill(&mut self, n: usize) -> Result<()> {
+        let mut d = flate2::Decompress::new(false);
         while self.pending.len() < n {
-            match read_block(&mut self.r)? {
-                Some(b) => self.pending.extend_from_slice(&inflate(&b)?),
-                None => return fmt_err("BAM header truncated"),
-            }
+            let Some(b) = read_block(&mut self.r)? else {
+                return fmt_err("BAM header truncated");
+            };
+            let (at, n) = (self.pending.len(), inflated_len(&b)?);
+            self.pending.reserve(n);
+            inflate_into(&mut d, &b, &mut self.pending.spare_capacity_mut()[..n])?;
+            // SAFETY: inflate_into wrote all `n` bytes
+            unsafe { self.pending.set_len(at + n) };
         }
         Ok(())
     }
 
-    /// The next chunk of whole records, or None at the end. Blocks are
-    /// inflated in parallel on the reader's own thread pool.
-    pub fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+    /// Reads about a batch of compressed bytes and returns them with the
+    /// range of each whole block in them, or None at the end of the input.
+    /// Bytes after the last whole block wait in `raw` for the next batch.
+    fn read_batch(&mut self) -> Result<Option<Batch>> {
+        // reused buffers keep their length, so only new ones are zeroed
+        let mut buf = self.spare.pop().unwrap_or_default();
+        if buf.len() < self.batch.max(self.raw.len()) {
+            buf.resize(self.batch.max(self.raw.len()), 0);
+        }
+        let mut filled = self.raw.len();
+        buf[..filled].copy_from_slice(&self.raw);
         loop {
-            if !self.eof {
-                let mut blocks = Vec::new();
-                let mut size = 0;
-                while size < BATCH {
-                    match read_block(&mut self.r)? {
-                        Some(b) => {
-                            size += b.len();
-                            blocks.push(b);
-                        }
-                        None => {
-                            self.eof = true;
-                            break;
-                        }
+            while filled < buf.len() {
+                match self.r.read(&mut buf[filled..]) {
+                    Ok(0) => {
+                        self.eof = true;
+                        break;
                     }
-                }
-                let plain: Vec<Vec<u8>> =
-                    self.pool.install(|| blocks.par_iter().map(|b| inflate(b)).collect::<Result<_>>())?;
-                for p in plain {
-                    self.pending.extend_from_slice(&p);
+                    Ok(k) => filled += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
-            // cut after the last whole record
-            let mut off = 0;
-            while off + 4 <= self.pending.len() {
-                let bs = u32::from_le_bytes(self.pending[off..off + 4].try_into().expect("4 bytes")) as usize;
-                if off + 4 + bs > self.pending.len() {
+            let mut blocks = Vec::new();
+            let mut at = 0;
+            let mut next = None;
+            while filled - at >= 18 {
+                let n = block_len(&buf[at..at + 18])?;
+                if at + n > filled {
+                    next = Some(n);
                     break;
                 }
-                off += 4 + bs;
+                blocks.push((at, at + n));
+                at += n;
             }
-            if off > 0 {
-                let rest = self.pending.split_off(off);
-                return Ok(Some(Chunk(std::mem::replace(&mut self.pending, rest))));
+            if self.eof && at < filled {
+                return fmt_err("BAM file ends inside a BGZF block");
             }
-            if self.eof {
-                if self.pending.is_empty() {
-                    return Ok(None);
+            if !blocks.is_empty() || self.eof {
+                self.raw.clear();
+                self.raw.extend_from_slice(&buf[at..filled]);
+                return Ok(if blocks.is_empty() { None } else { Some((buf, blocks)) });
+            }
+            // a batch smaller than one block (only in tests): make room for
+            // the block, or for its header
+            buf.resize(next.unwrap_or(18), 0);
+        }
+    }
+
+    /// The next chunk of whole records, or None at the end. While this
+    /// thread reads ahead, up to [`IN_FLIGHT`] batches inflate on the
+    /// reader's own thread pool.
+    pub fn next_chunk(&mut self) -> Result<Option<Chunk>> {
+        loop {
+            while !self.eof && self.inflating.len() < IN_FLIGHT {
+                let Some((raw, blocks)) = self.read_batch()? else { break };
+                let (tx, rx) = mpsc::sync_channel(1);
+                self.pool.spawn(move || {
+                    // the reader may have been dropped; then no one is waiting
+                    let _ = tx.send(inflate_batch(raw, &blocks));
+                });
+                self.inflating.push_back(rx);
+            }
+            let Inflated { data: plain, scanned, raw } = match self.inflating.pop_front() {
+                Some(rx) => rx.recv().map_err(|_| Error::Format("BGZF inflation stopped".into()))??,
+                None if self.pending.is_empty() => return Ok(None),
+                None => {
+                    // all read and inflated: what is left must be whole records
+                    let rest = std::mem::take(&mut self.pending);
+                    if whole_records(&rest) != rest.len() {
+                        return fmt_err("BAM file ends inside a record");
+                    }
+                    return Ok(Some(Chunk(rest)));
                 }
-                return fmt_err("BAM file ends inside a record");
+            };
+            if self.spare.len() < IN_FLIGHT {
+                self.spare.push(raw);
             }
+            // a record may have begun in the batch before
+            let shift = self.pending.len();
+            let mut buf = if self.pending.is_empty() {
+                plain
+            } else {
+                let mut b = Vec::with_capacity(self.pending.len() + plain.len());
+                b.extend_from_slice(&self.pending);
+                b.extend_from_slice(&plain);
+                self.pending.clear();
+                b
+            };
+            let off = whole_records_from(&buf, &scanned, shift);
+            if off == 0 {
+                // no record ends in this batch yet
+                self.pending = buf;
+                continue;
+            }
+            self.pending.extend_from_slice(&buf[off..]);
+            buf.truncate(off);
+            return Ok(Some(Chunk(buf)));
         }
     }
 }
@@ -245,4 +455,209 @@ pub fn decode_chunk(chunk: &Chunk, want: &Want, _ctx: &Context, out: &mut Record
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes that do not compress away, from a seed.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // half noise, half runs, so blocks both deflate and store
+                if i % 64 < 32 { x as u8 } else { b'A' + (i / 64 % 4) as u8 }
+            })
+            .collect()
+    }
+
+    /// A BAM file (BGZF at level 1) holding records of these body lengths,
+    /// and the record bytes (lengths included) it should give back.
+    fn bam(lens: &[usize], eof: bool) -> (Vec<u8>, Vec<u8>) {
+        bam_with(lens, eof, false)
+    }
+
+    /// As [`bam`]; `aligned` starts a new block before any record that
+    /// would not fit in the current one, as htslib does (records larger
+    /// than a block still span blocks).
+    fn bam_with(lens: &[usize], eof: bool, aligned: bool) -> (Vec<u8>, Vec<u8>) {
+        let text = b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n";
+        let mut plain = b"BAM\x01".to_vec();
+        plain.extend_from_slice(&(text.len() as i32).to_le_bytes());
+        plain.extend_from_slice(text);
+        plain.extend_from_slice(&1i32.to_le_bytes());
+        plain.extend_from_slice(&5i32.to_le_bytes());
+        plain.extend_from_slice(b"chr1\0");
+        plain.extend_from_slice(&1000i32.to_le_bytes());
+        let mut recs = Vec::new();
+        for (i, &n) in lens.iter().enumerate() {
+            recs.extend_from_slice(&(n as u32).to_le_bytes());
+            recs.extend_from_slice(&noise(n, i as u64 + 7));
+        }
+        let mut gz = Vec::new();
+        if aligned {
+            // the header in blocks of its own, then records packed whole
+            crate::bgzf::compress(&plain, 1, &mut gz);
+            let mut block = Vec::new();
+            let mut at = 0;
+            while at < recs.len() {
+                let n = 4 + u32::from_le_bytes(recs[at..at + 4].try_into().unwrap()) as usize;
+                if !block.is_empty() && block.len() + n > crate::bgzf::BLOCK {
+                    crate::bgzf::block(&block, 1, &mut gz);
+                    block.clear();
+                }
+                block.extend_from_slice(&recs[at..at + n]);
+                while block.len() >= crate::bgzf::BLOCK {
+                    crate::bgzf::block(&block[..crate::bgzf::BLOCK], 1, &mut gz);
+                    block.drain(..crate::bgzf::BLOCK);
+                }
+                at += n;
+            }
+            if !block.is_empty() {
+                crate::bgzf::block(&block, 1, &mut gz);
+            }
+        } else {
+            plain.extend_from_slice(&recs);
+            crate::bgzf::compress(&plain, 1, &mut gz);
+        }
+        if eof {
+            gz.extend_from_slice(crate::bgzf::EOF);
+        }
+        (gz, recs)
+    }
+
+    fn read_all(gz: &[u8], batch: usize) -> Result<Vec<Vec<u8>>> {
+        let mut r = Reader::new(gz)?;
+        assert_eq!(r.header.refs, vec![("chr1".to_string(), 1000)]);
+        r.batch = batch;
+        let mut chunks = Vec::new();
+        while let Some(c) = r.next_chunk()? {
+            chunks.push(c.0);
+        }
+        Ok(chunks)
+    }
+
+    /// Small and large records (some larger than a block or a batch) come
+    /// back whole and in order, whatever the batch size.
+    #[test]
+    fn records_across_batches() {
+        let mut lens: Vec<usize> = (0..3000).map(|i| 33 + i * 37 % 900).collect();
+        lens.splice(100..100, [70_000, 300_000, 40]);
+        lens.push(150_000);
+        let (gz, recs) = bam(&lens, true);
+        for batch in [1, 100, 30_000, 200_000, BATCH] {
+            let chunks = read_all(&gz, batch).expect("read");
+            for c in &chunks {
+                assert!(!c.is_empty());
+                assert_eq!(whole_records(c), c.len(), "chunk ends inside a record (batch {batch})");
+            }
+            assert_eq!(chunks.concat(), recs, "batch {batch}");
+        }
+    }
+
+    /// The same with blocks cut before records, as samtools writes them, so
+    /// that the per-block walks are used.
+    #[test]
+    fn records_in_aligned_blocks() {
+        let mut lens: Vec<usize> = (0..5000).map(|i| 33 + i * 53 % 700).collect();
+        for (i, big) in [(300, 70_000), (301, 200), (2000, 140_000), (4000, 65_000)] {
+            lens.insert(i, big);
+        }
+        let (gz, recs) = bam_with(&lens, true, true);
+        for batch in [1, 100, 30_000, 200_000, BATCH] {
+            let chunks = read_all(&gz, batch).expect("read");
+            for c in &chunks {
+                assert_eq!(whole_records(c), c.len(), "chunk ends inside a record (batch {batch})");
+            }
+            assert_eq!(chunks.concat(), recs, "batch {batch}");
+        }
+    }
+
+    /// Jumping over per-block walks ends where walking record by record
+    /// does, wherever the blocks start (on records or inside them), with
+    /// and without bytes carried from a batch before.
+    #[test]
+    fn walks_agree() {
+        let lens: Vec<usize> = (0..400).map(|i| 30 + i * 97 % 3000).collect();
+        let mut recs = Vec::new();
+        let mut starts = Vec::new();
+        for (i, &n) in lens.iter().enumerate() {
+            starts.push(recs.len());
+            recs.extend_from_slice(&(n as u32).to_le_bytes());
+            recs.extend_from_slice(&noise(n, i as u64));
+        }
+        let mut x = 99u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize
+        };
+        for trial in 0..600 {
+            // records from r0 to end; the first t bytes were carried over
+            let r0 = starts[rand() % 40];
+            let end = r0 + rand() % (recs.len() - r0 + 1);
+            let t = [0, 1, 3, 4, 50, 5000][trial % 6].min(end - r0);
+            let (buf, plain) = (&recs[r0..end], &recs[r0 + t..end]);
+            // blocks of `plain`: some start on records, some anywhere
+            let mut cuts = vec![0];
+            while *cuts.last().unwrap() < plain.len() {
+                let last = *cuts.last().unwrap();
+                let next = if rand() % 3 == 0 {
+                    starts.iter().map(|&s| s.wrapping_sub(r0 + t)).find(|&s| s > last && s < plain.len()).unwrap_or(plain.len())
+                } else {
+                    (last + 1 + rand() % 9000).min(plain.len())
+                };
+                cuts.push(next);
+            }
+            let scanned: Vec<(usize, usize)> = cuts
+                .windows(2)
+                .map(|w| (w[0], w[0] + whole_records(&plain[w[0]..w[1]])))
+                .filter(|&(s, e)| e > s)
+                .collect();
+            assert_eq!(whole_records_from(buf, &scanned, t), whole_records(buf), "trial {trial}");
+        }
+    }
+
+    /// A file without the end-of-file block still gives its records.
+    #[test]
+    fn no_eof_block() {
+        let (gz, recs) = bam(&[50, 60, 70], false);
+        assert_eq!(read_all(&gz, BATCH).expect("read").concat(), recs);
+        let (gz, recs) = bam(&[], true);
+        assert_eq!(read_all(&gz, BATCH).expect("read").concat(), recs);
+    }
+
+    #[test]
+    fn damage_is_reported() {
+        let lens: Vec<usize> = (0..2000).map(|i| 40 + i % 500).collect();
+        let (gz, _) = bam(&lens, true);
+        let err = |gz: &[u8]| match read_all(gz, 50_000) {
+            Ok(_) => panic!("damage not noticed"),
+            Err(e) => e.to_string(),
+        };
+        // a flipped byte inside a later block
+        let mut bad = gz.clone();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0x55;
+        let e = err(&bad);
+        assert!(e.contains("inflate") || e.contains("CRC") || e.contains("BGZF"), "{e}");
+        // cut inside a block
+        assert!(err(&gz[..gz.len() - 1000]).contains("inside a BGZF block"));
+        // cut between blocks, inside a record
+        let mut at = 0;
+        let mut starts = Vec::new();
+        while at < gz.len() {
+            starts.push(at);
+            at += block_len(&gz[at..at + 18]).expect("block");
+        }
+        let cut = starts[starts.len() / 2];
+        let mut short = gz[..cut].to_vec();
+        short.extend_from_slice(crate::bgzf::EOF);
+        assert!(err(&short).contains("inside a record"));
+    }
 }

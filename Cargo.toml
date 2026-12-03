@@ -15,7 +15,9 @@ categories = ["science", "parser-implementations"]
 [dependencies]
 # pure-Rust backends: libbz2-rs-sys and zlib-rs
 bzip2 = "0.6"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# runtime_detection lets zlib-rs use AVX2, BMI2 and PCLMULQDQ where the CPU has
+# them (without it, inflating is 10-30% slower and CRC-32 checks several times)
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 md-5 = "0.10"
 rayon = "1.10"
 

@@ -90,7 +90,7 @@ Backends are pure Rust: zlib-rs and libbz2-rs-sys. BAM output and BAM indexes (`
 - **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.
 - **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
 - **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
-- **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM.
+- **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM; flagstat also on a whole 9 GB HiFi BAM and 10 GB of a samtools-sorted Hi-C BAM, whose SAM output is unchanged from 0.2.1.
 - **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
 
 ## Speed
@@ -114,6 +114,15 @@ Writing CRAM 3.1 (`view -o`, samtools `view -C --output-fmt-option version=3.1`)
 |---|---|---|
 | Hi-C CRAM (433M reads) | 296 s, 0.55 GB memory, 9.39 GB file | 333 s, 1.66 GB, 9.10 GB |
 | PacBio CRAM (8.8M reads) | 139 s, 3.69 GB file | 166 s, 3.60 GB |
+
+BAM `flagstat`, 8 threads, files cached (the median of two runs):
+
+| | mmst | samtools |
+|---|---|---|
+| raw HiFi BAM (9 GB; 41 GB inflated) | 16 s | 12 s |
+| Hi-C BAM, the first 10 GB (43 GB inflated) | 19 s | 19 s |
+
+mmst uses about 40% more CPU time than samtools, mostly in inflating (zlib-rs, pure Rust; samtools uses libdeflate). On Hi-C, with many more records, samtools keeps fewer of its 8 threads busy (4.7 on average, against 6 on HiFi), which evens that out. 0.2.1 took 1.9 times samtools' time on the HiFi BAM and 2.8 times on Hi-C.
 
 samtools decodes both mmst files identically to the originals. mmst uses about a third more CPU time than samtools on Hi-C, and about the same on PacBio.
 
