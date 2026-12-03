@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.2 (Davilanthus) - 2026-12-03
+
+Faster BAM reading.
+
+- BAM: the file is read ahead in 4 MB batches while up to four batches
+  inflate at once, each block straight into its place; buffers are reused
+  and not zeroed first. Record boundaries are found as each block is
+  inflated, while it is in cache, and where a record starts at a block's
+  start (as in files samtools writes) the reader jumps the whole block
+  instead of stepping record by record. `flagstat`, 8 threads, cached: a
+  9 GB HiFi BAM in 16 s and 10 GB of a Hi-C BAM in 19 s, against samtools'
+  12 s and 19 s; 0.2.1 took 1.9 and 2.8 times samtools' time.
+- flate2's `runtime_detection` feature is now on (flate2 1.1.10 or later),
+  so zlib-rs uses AVX2, BMI2 and PCLMULQDQ where the CPU has them. Without
+  it, inflating was slower and CRC-32 checks took about a sixth of BAM
+  reading. Gzip blocks in CRAM and CRAM writing gain too.
+- BAM errors say more: a file that ends inside a BGZF block, a block that
+  fails its CRC, inflates to the wrong size or claims more than 64 KiB.
+- `examples/bam_read.rs` times BAM reading in parts (the reader alone, and
+  inflating alone).
+
 ## 0.2.1 (Plukenetia) - 2026-12-02
 
 A friendlier library, help pages, and Hi-C from BAM.
