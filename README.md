@@ -80,7 +80,7 @@ The library also provides:
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Backends are pure Rust: zlib-rs and libbz2-rs-sys. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
+Backends are pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip and for compressing, and libbz2-rs-sys. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
 
 ## Validation
 
@@ -123,7 +123,7 @@ BAM `flagstat`, 8 threads, files cached (the median of two runs):
 | raw HiFi BAM (9 GB; 41 GB inflated) | 16 s | 12 s |
 | Hi-C BAM, the first 10 GB (43 GB inflated) | 19 s | 19 s |
 
-mmst uses about 40% more CPU time than samtools, mostly in inflating (zlib-rs, pure Rust; samtools uses libdeflate). On Hi-C, with many more records, samtools keeps fewer of its 8 threads busy (4.7 on average, against 6 on HiFi), which evens that out. 0.2.1 took 1.9 times samtools' time on the HiFi BAM and 2.8 times on Hi-C.
+mmst uses about 40% more CPU time than samtools, mostly in inflating (zlib-rs, pure Rust; samtools uses libdeflate). On Hi-C, with many more records, samtools keeps fewer of its 8 threads busy (4.7 on average, against 6 on HiFi), which evens that out. 0.2.1 took 1.9 times samtools' time on the HiFi BAM and 2.8 times on Hi-C. These are 0.2.2's times; since then BGZF blocks are inflated with zflate, which takes `flagstat` 28% less time on a HiFi BAM and 13% less on Hi-C (7 threads, against 0.2.2's inflating).
 
 samtools decodes both mmst files identically to the originals. mmst uses about a third more CPU time than samtools on Hi-C, and about the same on PacBio.
 

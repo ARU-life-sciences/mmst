@@ -2,7 +2,7 @@
 name = "mmst"
 version = "0.2.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
 license = "MIT"
 include = ["/src", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
@@ -20,6 +20,9 @@ bzip2 = "0.6"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 md-5 = "0.10"
 rayon = "1.10"
+# BGZF blocks (BAM) and gzip blocks (CRAM): a pure-Rust port of libdeflate, whole
+# blocks in and out, as htslib reads them
+zflate = "1.0"
 
 [profile.release]
 lto = "fat"

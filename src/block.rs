@@ -64,6 +64,11 @@ pub fn method_name(m: u8) -> &'static str {
     }
 }
 
+thread_local! {
+    /// A gzip decompressor per thread, its tables reused from block to block.
+    static GUNZIP: std::cell::RefCell<zflate::Decompressor> = std::cell::RefCell::new(zflate::Decompressor::new());
+}
+
 impl RawBlock<'_> {
     /// The block's bytes, decompressed.
     pub fn decode(&self) -> Result<Vec<u8>> {
@@ -75,8 +80,13 @@ impl RawBlock<'_> {
         let out = match self.method {
             0 => self.data.to_vec(),
             1 => {
-                let mut v = Vec::with_capacity(self.raw_size);
-                flate2::read::MultiGzDecoder::new(self.data).read_to_end(&mut v)?;
+                // as htslib reads it (libdeflate): one gzip member, which must inflate to
+                // the stated size; data after it is ignored
+                let mut v = vec![0u8; self.raw_size];
+                let n = GUNZIP
+                    .with_borrow_mut(|d| d.gzip_decompress(self.data, &mut v))
+                    .map_err(|e| Error::Format(format!("block {} (gzip) does not inflate: {e}", self.content_id)))?;
+                v.truncate(n);
                 v
             }
             2 => {

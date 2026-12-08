@@ -33,6 +33,23 @@ Fixes from the samtools/hts-specs test files, which are built to break decoders
 - `tests/hts_specs.rs` decodes the 197 codec test streams of hts-specs (set
   `HTS_SPECS`); `tests/regress.rs` has a test for each fix.
 
+Faster inflating, with zflate (a pure-Rust port of libdeflate).
+
+- BGZF blocks (BAM) are inflated and CRC-checked with zflate. On 7 threads,
+  `flagstat` takes 28% less time on a HiFi BAM and 13% less on Hi-C, `fastq`
+  18% and 12% less (`dev/bam-time.sh`; the median of six pairs). Each block's
+  64 KB is zeroed before it is inflated, as zflate writes only to initialised
+  memory.
+- CRAM gzip blocks are inflated with zflate too, as htslib reads them with
+  libdeflate: one gzip member, which must inflate to the stated size (mmst
+  read any further members). `fastq` on a raw Hi-C CRAM uses 12% less CPU
+  time; on mapped Hi-C and PacBio CRAMs the change is too small to see
+  (`dev/read-time.sh`).
+- Output is unchanged: the same md5s on HiFi and Hi-C BAM and three ToL CRAMs,
+  and the same results on all 801 hts-specs comparisons. zlib-rs still reads
+  gzip streams and FASTA references, and does all compressing.
+- The minimum Rust version is now 1.91 (zflate needs it).
+
 ## 0.2.2 (Davilanthus) - 2026-12-03
 
 Faster BAM reading.

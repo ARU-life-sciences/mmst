@@ -103,7 +103,7 @@ fn inflated_len(block: &[u8]) -> Result<usize> {
 
 /// Inflates a whole block into `out`, which is exactly its ISIZE long,
 /// checks its CRC and returns the bytes. `d` is reused from block to block.
-fn inflate_into<'a>(d: &mut flate2::Decompress, block: &[u8], out: &'a mut [MaybeUninit<u8>]) -> Result<&'a [u8]> {
+fn inflate_into<'a>(d: &mut zflate::Decompressor, block: &[u8], out: &'a mut [MaybeUninit<u8>]) -> Result<&'a [u8]> {
     let n = block.len();
     let xlen = u16::from_le_bytes([block[10], block[11]]) as usize;
     if 12 + xlen + 8 > n {
@@ -111,26 +111,22 @@ fn inflate_into<'a>(d: &mut flate2::Decompress, block: &[u8], out: &'a mut [Mayb
     }
     let data = &block[12 + xlen..n - 8];
     let crc = u32::from_le_bytes(block[n - 8..n - 4].try_into().expect("4 bytes"));
-    let want = out.len();
-    d.reset(false);
-    let before = d.total_out();
-    // the empty end-of-file block still has a deflate stream to check
-    let mut spare = [MaybeUninit::uninit(); 1];
-    let dest = if want == 0 { &mut spare[..] } else { &mut *out };
-    let status = d
-        .decompress_uninit(data, dest, flate2::FlushDecompress::Finish)
+    // zflate writes to initialised memory: zeroed here, a block at a time, while in cache
+    out.fill(MaybeUninit::new(0));
+    // SAFETY: every byte of `out` was just written
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len()) };
+    // the empty end-of-file block still has a deflate stream to check: a stream that
+    // inflates to more than ISIZE fails for want of room
+    let got = d
+        .deflate_decompress(data, out)
         .map_err(|e| Error::Format(format!("BGZF block does not inflate: {e}")))?;
-    if status != flate2::Status::StreamEnd || (d.total_out() - before) as usize != want {
+    if got != out.len() {
         return fmt_err("BGZF block does not inflate to its stated size");
     }
-    // SAFETY: the inflater wrote `want` bytes from the start of `out`
-    let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), want) };
-    let mut c = flate2::Crc::new();
-    c.update(bytes);
-    if c.sum() != crc {
+    if zflate::crc32(0, out) != crc {
         return fmt_err("BGZF block fails its CRC check");
     }
-    Ok(bytes)
+    Ok(out)
 }
 
 /// Inflates a batch of whole blocks (`raw[s..e]` for each range) into one
@@ -153,7 +149,7 @@ fn inflate_batch(raw: Vec<u8>, blocks: &[(usize, usize)]) -> Result<Inflated> {
     let walks = parts
         .into_par_iter()
         .map_init(
-            || flate2::Decompress::new(false),
+            zflate::Decompressor::new,
             |d, (block, out, at)| Ok((at, at + whole_records(inflate_into(d, block, out)?))),
         )
         .collect::<Result<Vec<_>>>()?;
@@ -247,7 +243,7 @@ impl<R: Read> Reader<R> {
 
     /// Inflates blocks one at a time until `n` bytes are pending.
     fn fill(&mut self, n: usize) -> Result<()> {
-        let mut d = flate2::Decompress::new(false);
+        let mut d = zflate::Decompressor::new();
         while self.pending.len() < n {
             let Some(b) = read_block(&mut self.r)? else {
                 return fmt_err("BAM header truncated");
