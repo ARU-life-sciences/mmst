@@ -1,0 +1,177 @@
+//! Regression tests, one per bug, named after the finding. HS-nn came from the samtools/hts-specs
+//! test files (dev/hts-specs/README.md); each builds its input here, so no data files are needed.
+
+use mmst::block::RawBlock;
+
+/// HS-01: htsjdk writes rANS blocks of 0 bytes for empty data series; mmst failed with
+/// "unexpected end of data" (hts-specs 1301_slice_aux.cram). htslib treats any block with a
+/// raw size of 0 as empty.
+#[test]
+fn hs01_empty_block_with_a_codec_is_empty() {
+    for method in [1, 2, 4, 5, 6, 7, 8] {
+        let b = RawBlock { method, content_type: 4, content_id: 3, raw_size: 0, data: &[] };
+        assert_eq!(b.decode().expect("empty block"), Vec::<u8>::new(), "method {method}");
+    }
+}
+
+/// Writes `text` to a file of its own in the test temp folder.
+fn tmp_file(name: &str, text: &[u8]) -> std::path::PathBuf {
+    let p = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&p, text).expect("write test input");
+    p
+}
+
+/// Every record of a SAM/BAM/CRAM file, or the first error.
+fn read_all(path: &std::path::Path, want: &mmst::Want) -> mmst::Result<(mmst::SamHeader, Vec<mmst::Record>)> {
+    use mmst::Source;
+    let mut r = mmst::open(path)?;
+    let h = r.header().clone();
+    let recs = r.records(want).collect::<mmst::Result<Vec<_>>>()?;
+    Ok((h, recs))
+}
+
+fn sam_text(h: &mmst::SamHeader, recs: &[mmst::Record]) -> String {
+    let mut out = Vec::new();
+    for r in recs {
+        mmst::sam::format_record(&mut out, r, h);
+    }
+    String::from_utf8(out).expect("utf8")
+}
+
+/// SAM records that htslib changes as it reads them (see HS-02..04), and what samtools 1.20
+/// `view` prints for them.
+const RULES_SAM: &str = "@SQ\tSN:chr1\tLN:1000
+r1\t0\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII
+r2\t16\tchr1\t51\t0\t*\t*\t0\t0\tACGT\tIIII
+r3\t0\tchr1\t0\t0\t4M\t*\t0\t0\tACGT\tIIII
+r4\t99\tchr1\t51\t1\t4M\t=\t0\t200\tACGT\tIIII
+r5\t4\t*\t0\t0\t*\t*\t0\t0\tU.0123acgtn\tIIIIIIIIIII
+*\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII
+@x\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII
+";
+const RULES_SAMTOOLS_VIEW: &str = "r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII
+r2\t20\tchr1\t51\t0\t*\t*\t0\t0\tACGT\tIIII
+r3\t4\t*\t0\t0\t4M\t*\t0\t0\tACGT\tIIII
+r4\t99\tchr1\t51\t1\t4M\t*\t0\t200\tACGT\tIIII
+r5\t4\t*\t0\t0\t*\t*\t0\t0\tNNACGTACGTN\tIIIIIIIIIII
+*\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII
+@x\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII
+";
+
+/// HS-02: htslib reads a mapped read with RNAME `*`, POS 0 or CIGAR `*` as unmapped, and a
+/// mate at PNEXT 0 as having no reference; mmst kept them as written, so view, flagstat and
+/// fastq differed from samtools, and writing CRAM failed (hts-specs SAMtags, cigar.pass2,
+/// flag.warn, pnext.warn). HS-03: bases go through htslib's table, `U` and `.` to N and
+/// `0123` to ACGT (seq.warn, seq.fail2). HS-04: after the header every line is a record, one
+/// starting with `@` too; mmst dropped it (qname.fail2). HS-05: QNAME `*` is kept, so fastq
+/// prints `@*` (qname.pass).
+#[test]
+fn hs02_to_hs05_sam_records_read_as_htslib_reads_them() {
+    let p = tmp_file("hs02.sam", RULES_SAM.as_bytes());
+    let (h, recs) = read_all(&p, &mmst::Want::all()).expect("read");
+    assert_eq!(sam_text(&h, &recs), RULES_SAMTOOLS_VIEW);
+    let mut fq = Vec::new();
+    for r in &recs {
+        mmst::stats::format_fastq(&mut fq, r, true);
+    }
+    let names: Vec<&str> = std::str::from_utf8(&fq).unwrap().lines().step_by(4).collect();
+    assert_eq!(names, ["@r1", "@r2", "@r3", "@r4/1", "@r5", "@*", "@@x"]);
+}
+
+/// HS-03: the whole base table against htslib 1.20's `seq_nt16_table` (hts.c), copied here.
+#[test]
+fn hs03_base_table_is_htslibs() {
+    const HTSLIB: [u8; 128] = [
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, //
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, //
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, //
+        1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 15, 15, 0, 15, 15, //
+        15, 1, 14, 2, 13, 15, 15, 4, 11, 15, 15, 12, 15, 3, 15, 15, //
+        15, 15, 5, 6, 8, 15, 7, 9, 15, 10, 15, 15, 15, 15, 15, 15, //
+        15, 1, 14, 2, 13, 15, 15, 4, 11, 15, 15, 12, 15, 3, 15, 15, //
+        15, 15, 5, 6, 8, 15, 7, 9, 15, 10, 15, 15, 15, 15, 15, 15, //
+    ];
+    for b in 0..=255u8 {
+        let want = if b < 128 { HTSLIB[b as usize] } else { 15 };
+        assert_eq!(mmst::sam::nt16_code(b), want, "byte {b} ({:?})", b as char);
+    }
+}
+
+/// HS-06: SAM that samtools rejects and mmst passed on (hts-specs sam/failed): each line must
+/// be an error, and the message must not call SAM "CRAM".
+#[test]
+fn hs06_bad_sam_records_are_errors() {
+    let long = "q".repeat(255);
+    let cases = [
+        ("SEQ and QUAL of different lengths", "r\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIII"),
+        ("QUAL without SEQ", "r\t4\t*\t0\t0\t*\t*\t0\t0\t*\tIII"),
+        ("CIGAR and SEQ of different lengths", "r\t0\tchr1\t1\t0\t5M\t*\t0\t0\tACGT\tIIII"),
+        ("CIGAR with trailing digits", "r\t0\tchr1\t1\t0\t4M2\t*\t0\t0\tACGT\tIIII"),
+        ("empty CIGAR", "r\t0\tchr1\t1\t0\t\t*\t0\t0\tACGT\tIIII"),
+        ("QNAME over 254 characters", &format!("{long}\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII")),
+        ("negative POS", "r\t0\tchr1\t-1\t0\t2M\t*\t0\t0\tAC\tII"),
+        ("negative PNEXT", "r\t0\tchr1\t1\t0\t2M\t=\t-1\t0\tAC\tII"),
+        ("QUAL character below '!'", "r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tI "),
+        ("odd hex digits", "r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\tXH:H:ABC"),
+        ("integer over uint32", "r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\tXI:i:4294967296"),
+        ("integer under int32", "r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\tXI:i:-2147483649"),
+    ];
+    for (what, line) in cases {
+        let p = tmp_file("hs06.sam", format!("@SQ\tSN:chr1\tLN:1000\n{line}\n").as_bytes());
+        match read_all(&p, &mmst::Want::all()) {
+            Ok(_) => panic!("{what}: accepted"),
+            Err(e) => assert!(!e.to_string().contains("CRAM"), "{what}: {e}"),
+        }
+    }
+    // an empty line among the records (hts-specs rnext.fail3), but a missing final newline is fine
+    let p = tmp_file("hs06b.sam", b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\n\n");
+    assert!(read_all(&p, &mmst::Want::all()).is_err(), "empty line accepted");
+    let p = tmp_file("hs06c.sam", b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII");
+    assert_eq!(read_all(&p, &mmst::Want::all()).expect("no final newline").1.len(), 1);
+    // the edges that are fine: int32 minimum, uint32 maximum, QUAL up to 160 as htslib allows
+    let p = tmp_file("hs06d.sam", b"r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tI\xa0\tXA:i:-2147483648\tXB:i:4294967295\n");
+    read_all(&p, &mmst::Want::all()).expect("edge values");
+}
+
+/// HS-07: samtools fastq keeps, of neighbouring records with the same name, one per read part
+/// (read 1, read 2, other): the first with base qualities, else the first; and writes read 1,
+/// read 2, then the other, whatever the file order. mmst wrote every record in file order
+/// (hts-specs level-*.bam/.cram, pos.warn1, aux.pass-*). The input is written as CRAM with
+/// three records per container, so groups run across containers; the expected text is
+/// samtools 1.20's `fastq` of the same records.
+#[test]
+fn hs07_fastq_keeps_samtools_choice_of_neighbouring_records() {
+    let sam = "a\t141\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII
+a\t77\t*\t0\t0\t*\t*\t0\t0\tTTTT\tIIII
+b\t77\t*\t0\t0\t*\t*\t0\t0\tCCCC\t*
+b\t77\t*\t0\t0\t*\t*\t0\t0\tGGGG\tJJJJ
+b\t141\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII
+c\t4\t*\t0\t0\t*\t*\t0\t0\tACAC\tIIII
+c\t77\t*\t0\t0\t*\t*\t0\t0\tGTGT\tIIII
+d\t77\t*\t0\t0\t*\t*\t0\t0\tAAAA\tIIII
+d\t77\t*\t0\t0\t*\t*\t0\t0\tCCCC\tKKKK
+e\t4\t*\t0\t0\t*\t*\t0\t0\tTGCA\tIIII
+";
+    let samtools = "@a/1\nTTTT\n+\nIIII\n@a/2\nACGT\n+\nIIII\n@b/1\nGGGG\n+\nJJJJ\n@b/2\nAAAA\n+\nIIII\n\
+                    @c/1\nGTGT\n+\nIIII\n@c\nACAC\n+\nIIII\n@d/1\nAAAA\n+\nIIII\n@e\nTGCA\n+\nIIII\n";
+    let sam_path = tmp_file("hs07.sam", sam.as_bytes());
+    let (h, recs) = read_all(&sam_path, &mmst::Want::all()).expect("read");
+    let cram_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("hs07.cram");
+    let o = mmst::write::Options::default();
+    let mut w = mmst::write::Writer::with_options(std::fs::File::create(&cram_path).unwrap(), &h, &o).unwrap();
+    for c in recs.chunks(3) {
+        w.write(mmst::write::encode(c, &h, None, &o).expect("encode")).expect("write");
+    }
+    w.finish().expect("finish");
+    for input in [&sam_path, &cram_path] {
+        for j in ["1", "4"] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+                .args(["fastq", "-j", j])
+                .arg(input)
+                .output()
+                .expect("run mmst");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), samtools, "{} -j {j}", input.display());
+        }
+    }
+}

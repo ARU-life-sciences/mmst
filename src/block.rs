@@ -67,6 +67,11 @@ pub fn method_name(m: u8) -> &'static str {
 impl RawBlock<'_> {
     /// The block's bytes, decompressed.
     pub fn decode(&self) -> Result<Vec<u8>> {
+        // An empty block is empty whatever its method, as in htslib (cram_uncompress_block):
+        // htsjdk writes rANS blocks of 0 bytes (hts-specs 1301_slice_aux.cram)
+        if self.raw_size == 0 {
+            return Ok(Vec::new());
+        }
         let out = match self.method {
             0 => self.data.to_vec(),
             1 => {

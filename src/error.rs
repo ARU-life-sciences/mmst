@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Errors from reading CRAM.
+/// Errors from reading CRAM, BAM or SAM.
 #[derive(Debug)]
 pub enum Error {
     /// I/O error.
@@ -17,7 +17,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "{e}"),
-            Error::Format(s) => write!(f, "malformed CRAM: {s}"),
+            Error::Format(s) => write!(f, "malformed input: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
             Error::Reference(s) => write!(f, "reference: {s}"),
         }

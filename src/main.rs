@@ -553,6 +553,11 @@ fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
         .map(|x| x.as_ref().is_some_and(|x| x.bgzf))
         .collect();
     let open: Vec<bool> = outs.iter().map(Option::is_some).collect();
+    let fmt = FastqFormat { split, open: &open, gz: &gz, suffix: o.suffix, level: o.level };
+    // Neighbouring records with the same name are one group, as in samtools (see fastq_pick).
+    // Workers write each container's whole groups; its first and last groups, which may
+    // continue into the next or previous container, go to the sink unwritten.
+    let mut carry: Vec<mmst::Record> = Vec::new();
     let mut err = None;
     mmst::par::for_each_container_with(
         &mut r,
@@ -560,39 +565,54 @@ fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
         &mmst::stats::fastq_want(),
         &ctx,
         |_, recs| {
-            let mut text: [Vec<u8>; 3] = Default::default();
-            for rec in recs.iter().filter(|r| r.flag & o.exclude == 0) {
-                let k = if !split {
-                    0
-                } else {
-                    match rec.flag & 0xC0 {
-                        0x40 => 1,
-                        0x80 => 2,
-                        _ => 0,
+            let owned = |g: &[&mmst::Record]| g.iter().map(|&r| r.clone()).collect::<Vec<_>>();
+            let mut part = FastqPart::default();
+            let (mut group, mut first) = (Vec::new(), true);
+            for r in recs.iter().filter(|r| r.flag & o.exclude == 0) {
+                if group.first().is_some_and(|g: &&mmst::Record| g.name != r.name) {
+                    if first {
+                        part.head = owned(&group);
+                        first = false;
+                    } else {
+                        fmt.group(&mut part.text, &group);
                     }
-                };
-                if open[k] {
-                    mmst::stats::format_fastq(&mut text[k], rec, o.suffix);
+                    group.clear();
                 }
+                group.push(r);
             }
-            // compressed here, on the worker threads
-            for k in 0..3 {
-                if gz[k] && !text[k].is_empty() {
-                    let mut c = Vec::with_capacity(text[k].len() / 3);
-                    mmst::bgzf::compress(&text[k], o.level, &mut c);
-                    text[k] = c;
-                }
+            if first {
+                part.head = owned(&group);
+            } else if !group.is_empty() {
+                fmt.compress(&mut part.text); // here, on the worker threads
+                part.tail = Some(owned(&group));
             }
-            Ok(text)
+            Ok(part)
         },
-        |text| {
-            for (k, t) in text.iter().enumerate() {
-                if let Some(out) = outs[k].as_mut()
-                    && let Err(e) = out.w.write_all(t)
-                {
-                    err = Some(e);
-                    return false;
+        |part| {
+            let res = (|| -> std::io::Result<()> {
+                if part.head.is_empty() {
+                    return Ok(());
                 }
+                if carry.first().is_some_and(|c| c.name == part.head[0].name) {
+                    carry.extend(part.head);
+                } else {
+                    fmt.write(&mut outs, &carry)?;
+                    carry = part.head;
+                }
+                if let Some(tail) = part.tail {
+                    fmt.write(&mut outs, &carry)?;
+                    for (k, t) in part.text.iter().enumerate() {
+                        if let Some(out) = outs[k].as_mut() {
+                            out.w.write_all(t)?;
+                        }
+                    }
+                    carry = tail;
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                err = Some(e);
+                return false;
             }
             true
         },
@@ -600,10 +620,99 @@ fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
     if let Some(e) = err {
         return Err(e.into());
     }
+    fmt.write(&mut outs, &carry)?;
     for out in outs.into_iter().flatten() {
         out.finish()?;
     }
     Ok(())
+}
+
+/// A container's FASTQ: its first group of records, the text of the groups after it but the
+/// last (compressed for .gz outputs), and its last group, if there are two or more.
+#[derive(Default)]
+struct FastqPart {
+    head: Vec<mmst::Record>,
+    text: [Vec<u8>; 3],
+    tail: Option<Vec<mmst::Record>>,
+}
+
+/// How `mmst fastq` writes: output slot 0 (everything, or -0 when split), 1 (-1) and 2 (-2).
+#[derive(Clone, Copy)]
+struct FastqFormat<'a> {
+    split: bool,
+    open: &'a [bool],
+    gz: &'a [bool],
+    suffix: bool,
+    level: u32,
+}
+
+impl FastqFormat<'_> {
+    /// Appends the records samtools keeps from a group of neighbouring records with one name.
+    fn group(&self, text: &mut [Vec<u8>; 3], group: &[&mmst::Record]) {
+        for r in fastq_pick(group).into_iter().flatten() {
+            let k = if self.split { read_part(r) } else { 0 };
+            if self.open[k] {
+                mmst::stats::format_fastq(&mut text[k], r, self.suffix);
+            }
+        }
+    }
+
+    fn compress(&self, text: &mut [Vec<u8>; 3]) {
+        for k in 0..3 {
+            if self.gz[k] && !text[k].is_empty() {
+                let mut c = Vec::with_capacity(text[k].len() / 3);
+                mmst::bgzf::compress(&text[k], self.level, &mut c);
+                text[k] = c;
+            }
+        }
+    }
+
+    /// Writes one group (from the sink, in file order).
+    fn write(&self, outs: &mut [Option<Out>], group: &[mmst::Record]) -> std::io::Result<()> {
+        if group.is_empty() {
+            return Ok(());
+        }
+        let mut text: [Vec<u8>; 3] = Default::default();
+        self.group(&mut text, &group.iter().collect::<Vec<_>>());
+        self.compress(&mut text);
+        for (k, t) in text.iter().enumerate() {
+            if let Some(out) = outs[k].as_mut() {
+                out.w.write_all(t)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// samtools' read part (bam_fastq.c, which_readpart): 1 for read 1 only, 2 for read 2 only,
+/// 0 otherwise.
+fn read_part(r: &mmst::Record) -> usize {
+    match r.flag & 0xC0 {
+        0x40 => 1,
+        0x80 => 2,
+        _ => 0,
+    }
+}
+
+/// What samtools fastq keeps of neighbouring records with the same name (samtools 1.20
+/// bam_fastq.c, bam2fq_mainloop and flush_rec): for each read part, the first copy with base
+/// qualities, or else the first copy; written read 1, read 2, then the rest, whatever their
+/// order in the file.
+fn fastq_pick<'a>(group: &[&'a mmst::Record]) -> [Option<&'a mmst::Record>; 3] {
+    let (mut best, mut score) = ([None; 3], [0u8; 3]);
+    for &r in group {
+        let part = read_part(r);
+        // htslib looks at the first quality, where 0xff means none
+        let s = match r.qual.first() {
+            Some(&q) => 1 + u8::from(q != 0xff),
+            None => 1 + u8::from(r.seq.is_empty()),
+        };
+        if score[part] < s {
+            score[part] = s;
+            best[part] = Some(r);
+        }
+    }
+    [best[1], best[2], best[0]]
 }
 
 fn run_contacts(file: &str, o: ContactOptions, summary: bool) -> mmst::Result<()> {

@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+Fixes from the samtools/hts-specs test files, which are built to break decoders
+(`dev/hts-specs/`).
+
+- CRAM: a block whose raw size is 0 is empty whatever its codec, as in htslib.
+  htsjdk writes rANS blocks of 0 bytes, which mmst failed on ("unexpected end
+  of data"; hts-specs `1301_slice_aux.cram`).
+- SAM input is read as htslib reads it, so records match samtools: a mapped
+  read with RNAME `*`, POS 0 or CIGAR `*` is flagged unmapped (and at POS 0
+  loses its RNAME); PNEXT 0 clears RNEXT; bases go through htslib's table
+  (`U` and `.` are N, `0123` are ACGT); QNAME `*` is kept, so `fastq` prints
+  `@*`; a line starting with `@` after the header is a record (mmst dropped
+  it).
+- SAM input that samtools rejects is an error: an empty line, a QNAME over 254
+  characters, a CIGAR without operations or with trailing digits, CIGAR and SEQ
+  or SEQ and QUAL of different lengths, a negative POS or PNEXT; when they are
+  decoded, QUAL characters below `!`, hex tags with an odd number of digits and
+  integer tags beyond int32/uint32. (Unknown references, MAPQ over 255 and bad
+  B, f or i values were already errors; samtools warns and goes on.)
+  The checks cost time: on one thread, over 600,000 Hi-C records of SAM,
+  `fastq` takes 20% longer than in 0.2.2, `flagstat` 10% and `view` 4%.
+  Bases are checked 16 at a time with SSE2 on x86-64; looked up one at a
+  time in htslib's table, they made `fastq` a third slower.
+- `fastq` chooses among neighbouring records with the same name as samtools
+  does: one each of read 1, read 2 and the rest, the first with base
+  qualities, written read 1 first. mmst wrote every record in file order, so
+  repeated records and mates stored read 2 first came out differently.
+- Errors in SAM and BAM no longer say "malformed CRAM" (now "malformed
+  input").
+- `tests/hts_specs.rs` decodes the 197 codec test streams of hts-specs (set
+  `HTS_SPECS`); `tests/regress.rs` has a test for each fix.
+
 ## 0.2.2 (Davilanthus) - 2026-12-03
 
 Faster BAM reading.
