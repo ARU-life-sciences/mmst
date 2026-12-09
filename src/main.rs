@@ -86,6 +86,17 @@ fn main() {
             .build_global()
             .unwrap_or_else(|e| die(&e.to_string()));
     }
+    // The provenance record (mmio), made before any output is created, so the inputs are
+    // fingerprinted as read. FASTQ and .crai have no place for it, so fastq and index write none.
+    let mut prov = mmio::provenance!()
+        .args(std::env::args_os().skip(1))
+        .off(flag("--no-provenance") || flag("--no-PG") || matches!(cmd, "fastq" | "index"))
+        .full(flag("--provenance-full"))
+        .input(file);
+    if let Some(t) = opt("-T") {
+        prov = prov.input(t);
+    }
+    let prov = &prov;
     let res = match cmd {
         "view" => view(
             file,
@@ -113,6 +124,7 @@ fn main() {
                     .map(|n| n.parse().unwrap_or_else(|_| die("bad -q")))
                     .unwrap_or(0),
             },
+            prov,
         ),
         "contacts" => run_contacts(
             file,
@@ -125,9 +137,10 @@ fn main() {
                 ..Default::default()
             },
             flag("--summary"),
+            prov,
         ),
-        "flagstat" => flagstat(file),
-        "idxstats" => idxstats(file),
+        "flagstat" => flagstat(file, prov),
+        "idxstats" => idxstats(file, prov),
         "depth" => depth(
             file,
             opt("-w")
@@ -137,6 +150,7 @@ fn main() {
                 .map(|n| n.parse().unwrap_or_else(|_| die("bad -Q")))
                 .unwrap_or(0),
             opt("-F").map(parse_flags).unwrap_or(0x704),
+            prov,
         ),
         "fastq" => fastq(
             file,
@@ -176,6 +190,7 @@ fn main() {
             opt("-c")
                 .map(|n| n.parse().unwrap_or(usize::MAX))
                 .unwrap_or(usize::MAX),
+            prov,
         ),
         _ => unreachable!("commands are checked above"),
     };
@@ -204,11 +219,16 @@ struct ViewOpts {
 }
 
 /// Converts any input to CRAM, encoding containers on all threads.
-fn write_cram(file: &str, out: &str, o: &ViewOpts) -> mmst::Result<()> {
+fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     use mmst::Source;
     let t0 = std::time::Instant::now();
-    let mut r = open_any(file)?;
-    let header = r.header().clone();
+    let r = open_any(file)?;
+    let mut header = r.header().clone();
+    // a CRAM file always gets the record (unless it is off)
+    if prov.is_on() {
+        header.text = with_provenance(&header.text, prov);
+    }
+    let mut r = Headed { inner: r, header: header.clone() };
     let fasta = open_ref(o.reference.as_deref())?;
     let reference = fasta.as_ref().map(|f| f as &dyn mmst::Reference);
     let prefix = std::path::Path::new(file)
@@ -251,19 +271,75 @@ fn open_ref(path: Option<&str>) -> mmst::Result<Option<mmst::Fasta>> {
     path.map(mmst::Fasta::open).transpose()
 }
 
-fn view(file: &str, o: &ViewOpts) -> mmst::Result<()> {
+/// Starts a table with the provenance line (`#mm {json}`), when it is on and stdout is a file:
+/// mmio's rule for tables, so pipes and the terminal see what samtools prints.
+fn stamp(w: &mut impl Write, prov: &mmio::Provenance) -> std::io::Result<()> {
+    if prov.wanted(None) {
+        prov.write_table(w)?;
+    }
+    Ok(())
+}
+
+/// SAM header `text` with mmst's provenance, where samtools puts its own @PG: the @PG line right
+/// after the last @PG line (at the end when there is none), chained to it, and the `@CO mm`
+/// line with the full record at the end.
+fn with_provenance(text: &str, prov: &mmio::Provenance) -> String {
+    let mut t = text.to_string();
+    if !t.is_empty() && !t.ends_with('\n') {
+        t.push('\n');
+    }
+    let mut after_pg = None;
+    let mut at = 0;
+    for line in t.split_inclusive('\n') {
+        at += line.len();
+        if line.starts_with("@PG\t") {
+            after_pg = Some(at);
+        }
+    }
+    let at = after_pg.unwrap_or(t.len());
+    t.insert_str(at, &prov.sam_pg_lines(text));
+    t.push_str(&prov.sam_co_line());
+    t
+}
+
+/// A reader whose header is replaced (with provenance added): the CRAM writer takes the header
+/// it writes from its input.
+struct Headed<S> {
+    inner: S,
+    header: mmst::SamHeader,
+}
+
+impl<S: mmst::Source> mmst::Source for Headed<S> {
+    type Chunk = S::Chunk;
+    fn header(&self) -> &mmst::SamHeader {
+        &self.header
+    }
+    fn next_chunk(&mut self, want: &Want) -> mmst::Result<Option<Self::Chunk>> {
+        self.inner.next_chunk(want)
+    }
+    fn decode(chunk: &Self::Chunk, want: &Want, ctx: &mmst::Context, out: &mut mmst::Records) -> mmst::Result<()> {
+        S::decode(chunk, want, ctx, out)
+    }
+}
+
+fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     use mmst::Source;
     if let Some(out) = &o.out {
         if !out.ends_with(".cram") {
             die("-o writes CRAM (OUT.cram); SAM goes to stdout");
         }
-        return write_cram(file, out, o);
+        return write_cram(file, out, o, prov);
     }
     let mut r = open_any(file)?;
     let header = r.header().clone();
     let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     if o.header || o.header_only {
-        w.write_all(header.text.as_bytes())?;
+        // mmst's @PG goes into pipes too, as samtools' does (--no-PG leaves it out)
+        if prov.is_on() {
+            w.write_all(with_provenance(&header.text, prov).as_bytes())?;
+        } else {
+            w.write_all(header.text.as_bytes())?;
+        }
         if o.header_only {
             return Ok(w.flush()?);
         }
@@ -421,7 +497,7 @@ fn fold<T: Send + Default>(
     Ok((acc.into_inner().expect("lock"), header))
 }
 
-fn flagstat(file: &str) -> mmst::Result<()> {
+fn flagstat(file: &str, prov: &mmio::Provenance) -> mmst::Result<()> {
     let (s, _) = fold(
         file,
         &mmst::stats::Flagstat::want(),
@@ -433,11 +509,13 @@ fn flagstat(file: &str) -> mmst::Result<()> {
         },
         |a, b| a.merge(&b),
     )?;
-    s.write(&mut std::io::stdout().lock())?;
+    let mut w = std::io::stdout().lock();
+    stamp(&mut w, prov)?;
+    s.write(&mut w)?;
     Ok(())
 }
 
-fn idxstats(file: &str) -> mmst::Result<()> {
+fn idxstats(file: &str, prov: &mmio::Provenance) -> mmst::Result<()> {
     let (s, h) = fold(
         file,
         &mmst::stats::Idxstats::want(),
@@ -454,11 +532,13 @@ fn idxstats(file: &str) -> mmst::Result<()> {
         },
     )?;
     let s = s.unwrap_or_else(|| mmst::stats::Idxstats::new(h.refs.len()));
-    s.write(&mut std::io::stdout().lock(), &h)?;
+    let mut w = std::io::stdout().lock();
+    stamp(&mut w, prov)?;
+    s.write(&mut w, &h)?;
     Ok(())
 }
 
-fn depth(file: &str, window: u64, min_mapq: u8, exclude: u16) -> mmst::Result<()> {
+fn depth(file: &str, window: u64, min_mapq: u8, exclude: u16, prov: &mmio::Provenance) -> mmst::Result<()> {
     use mmst::Source;
     let r = open_any(file)?;
     let d = mmst::stats::WindowDepth::new(r.header(), window);
@@ -477,6 +557,7 @@ fn depth(file: &str, window: u64, min_mapq: u8, exclude: u16) -> mmst::Result<()
         |_, _| {},
     )?;
     let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    stamp(&mut w, prov)?;
     d.write_bed(&mut w, &h)?;
     Ok(w.flush()?)
 }
@@ -715,11 +796,14 @@ fn fastq_pick<'a>(group: &[&'a mmst::Record]) -> [Option<&'a mmst::Record>; 3] {
     [best[1], best[2], best[0]]
 }
 
-fn run_contacts(file: &str, o: ContactOptions, summary: bool) -> mmst::Result<()> {
+fn run_contacts(file: &str, o: ContactOptions, summary: bool, prov: &mmio::Provenance) -> mmst::Result<()> {
     let mut r = open(file)?;
     let names: Vec<String> = r.header.refs.iter().map(|x| x.0.clone()).collect();
     let t0 = std::time::Instant::now();
     let mut w = BufWriter::new(std::io::stdout().lock());
+    if !summary {
+        stamp(&mut w, prov)?;
+    }
     let mut n = 0u64;
     let st = contacts(&mut r, &o, |cs| {
         n += cs.len() as u64;
@@ -749,7 +833,7 @@ fn run_contacts(file: &str, o: ContactOptions, summary: bool) -> mmst::Result<()
     Ok(())
 }
 
-fn blocks(file: &str, limit: usize) -> mmst::Result<()> {
+fn blocks(file: &str, limit: usize, prov: &mmio::Provenance) -> mmst::Result<()> {
     let mut r = open(file)?;
     // content id -> (method -> (blocks, compressed bytes, raw bytes))
     let mut m: BTreeMap<(u8, i32), BTreeMap<&'static str, (u64, u64, u64)>> = BTreeMap::new();
@@ -773,6 +857,7 @@ fn blocks(file: &str, limit: usize) -> mmst::Result<()> {
         }
     }
     let mut w = BufWriter::new(std::io::stdout().lock());
+    stamp(&mut w, prov)?;
     writeln!(w, "type\tcontent_id\tmethod\tblocks\tbytes\traw_bytes")?;
     for ((t, id), ms) in m {
         for (meth, (n, b, rb)) in ms {

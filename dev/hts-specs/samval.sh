@@ -8,6 +8,8 @@
 #
 # Usage: samval.sh HTS_SPECS_TEST_DIR MMST_BINARY SAMVAL_BINARY OUT.tsv
 set -uo pipefail
+# outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
+export MM_NO_PROVENANCE=1
 T=$(realpath "$1"); M=$(realpath "$2"); SV=$(realpath "$3"); OUT=$4
 source /etc/profile.d/modules.sh
 module load samtools/1.20--h50ea8bc_0

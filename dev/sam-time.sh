@@ -5,6 +5,8 @@
 #
 # Usage: sam-time.sh OLD_MMST NEW_MMST FILE.sam > times.tsv
 set -uo pipefail
+# outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
+export MM_NO_PROVENANCE=1
 O=$(realpath "$1"); N=$(realpath "$2"); F=$3
 tm=$(mktemp); trap 'rm -f "$tm"' EXIT
 cat "$F" > /dev/null

@@ -123,12 +123,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd8a848a754f79f2e0b24f1f9f78beb45b5bbbde7d289e52425b2577ec3e6101"
+dependencies = [
+ "xxhash-rust",
+]
+
+[[package]]
 name = "mmst"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bzip2",
  "flate2",
  "md-5",
+ "mm-io",
  "rayon",
  "zflate",
 ]
@@ -170,6 +180,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "zflate"

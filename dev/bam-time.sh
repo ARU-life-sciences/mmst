@@ -5,6 +5,8 @@
 #
 # Usage: bam-time.sh OLD_MMST NEW_MMST NTOOLS OUT.tsv WORKDIR THREADS  (WORKDIR on Lustre)
 set -uo pipefail
+# outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
+export MM_NO_PROVENANCE=1
 O=$(realpath "$1"); N=$(realpath "$2"); NT=$3; R=$4; W=$5; T=$6
 export TMPDIR=/tmp
 source /etc/profile.d/modules.sh; module load samtools/1.20--h50ea8bc_0

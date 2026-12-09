@@ -5,6 +5,8 @@
 #
 # Usage: read-time.sh OLD_MMST NEW_MMST OUT.tsv THREADS LABEL=FILE[@REF] ...
 set -uo pipefail
+# outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
+export MM_NO_PROVENANCE=1
 O=$(realpath "$1"); N=$(realpath "$2"); R=$3; T=$4; shift 4
 tm=$(mktemp); trap 'rm -f "$tm"' EXIT
 echo "host $(hostname), $T threads, load $(cut -d' ' -f1-3 /proc/loadavg)"

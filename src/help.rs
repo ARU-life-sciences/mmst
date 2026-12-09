@@ -9,8 +9,9 @@ pub const OVERVIEW: &str = concat!(
 
 Reads CRAM (3.0, 3.1), BAM and SAM (plain or gzip); writes SAM, FASTQ and
 CRAM. Where samtools has the same command, the output is byte-identical to
-samtools 1.20's. Each command decodes only the fields it needs, and skips on
-disk the parts of a CRAM file it does not need.
+samtools 1.20's, apart from the provenance record (below). Each command
+decodes only the fields it needs, and skips on disk the parts of a CRAM file
+it does not need.
 
 Usage: mmst COMMAND FILE [options]
 
@@ -29,6 +30,12 @@ Examples:
   mmst view aln.cram chr2:1,000,000-1,100,000 -T ref.fa | less -S
   mmst fastq reads.bam -o reads.fq.gz
   mmst view aln.bam -T ref.fa -o aln.cram --write-index
+
+Provenance (as all mm* tools): SAM and CRAM headers get an @PG line for mmst
+and an '@CO mm {...}' line with the full record (version, git commit, command
+line, inputs with fingerprints); tables written to a file (not a pipe) start
+with '#mm {...}'. FASTQ and indexes get none. --no-provenance, or
+MM_NO_PROVENANCE=1, leaves it out; view also takes samtools' --no-PG.
 
 More:
   mmst help COMMAND        options, output and examples (or: mmst COMMAND --help)
@@ -65,6 +72,12 @@ Options:
   -q MAPQ         keep records with mapping quality at least MAPQ
   -n N            stop after N records
   -j N            threads (default: all cores)
+  --no-PG, --no-provenance
+                  no @PG or '@CO mm' line for mmst in the header (it goes
+                  into pipes too, as samtools' @PG does)
+  --provenance-full
+                  fingerprint whole input files in the record (default: the
+                  size and the first and last MiB)
 
 Writing CRAM:
   -o OUT.cram     write CRAM instead of SAM (-f, -F and -q still apply)
@@ -105,6 +118,8 @@ of a Hi-C CRAM).
 
 Options:
   -j N    threads (default: all cores)
+  --no-provenance     no '#mm' first line (written only when the output is a file)
+  --provenance-full   fingerprint whole input files in it
 
 Examples:
   mmst flagstat aln.cram
@@ -122,6 +137,8 @@ decoded.
 
 Options:
   -j N    threads (default: all cores)
+  --no-provenance     no '#mm' first line (written only when the output is a file)
+  --provenance-full   fingerprint whole input files in it
 
 Examples:
   mmst idxstats aln.cram
@@ -143,6 +160,8 @@ Options:
   -F FLAGS    skip reads with any of FLAGS (default 0x704: unmapped,
               secondary, QC-failed, duplicate)
   -j N        threads (default: all cores)
+  --no-provenance     no '#mm' first line (written only when the output is a file)
+  --provenance-full   fingerprint whole input files in it
 
 Examples:
   mmst depth aln.cram -w 100000 > depth.bed
@@ -224,6 +243,8 @@ Options:
   --no-chimeric  pairs only
   --summary      counts only, no contacts
   -j N           threads (default: all cores)
+  --no-provenance     no '#mm' first line (written only when the output is a file)
+  --provenance-full   fingerprint whole input files in it
 
 Examples:
   mmst contacts hic.cram > contacts.tsv
@@ -241,6 +262,8 @@ depend on the program that wrote the file), 5 core bit stream.
 
 Options:
   -c N    read only the first N containers
+  --no-provenance     no '#mm' first line (written only when the output is a file)
+  --provenance-full   fingerprint whole input files in it
 
 Examples:
   mmst blocks aln.cram -c 10 | sort -k5,5nr | head      biggest parts of the first 10 containers
@@ -324,9 +347,12 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("--cram-version", true),
             ("-l", true),
             ("-j", true),
+            ("--no-PG", false),
+            ("--no-provenance", false),
+            ("--provenance-full", false),
         ],
-        "flagstat" | "idxstats" => &[("-j", true)],
-        "depth" => &[("-w", true), ("-Q", true), ("-F", true), ("-j", true)],
+        "flagstat" | "idxstats" => &[("-j", true), ("--no-provenance", false), ("--provenance-full", false)],
+        "depth" => &[("-w", true), ("-Q", true), ("-F", true), ("-j", true), ("--no-provenance", false), ("--provenance-full", false)],
         "fastq" => &[
             ("-T", true),
             ("-o", true),
@@ -340,8 +366,15 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("-j", true),
         ],
         "index" => &[("-o", true), ("-j", true)],
-        "contacts" => &[("-q", true), ("--keep-dup", false), ("--no-chimeric", false), ("--summary", false), ("-j", true)],
-        "blocks" => &[("-c", true)],
+        "contacts" => &[
+            ("-q", true),
+            ("--keep-dup", false),
+            ("--no-chimeric", false),
+            ("--summary", false),
+            ("-j", true),
+            ("--no-provenance", false), ("--provenance-full", false),
+        ],
+        "blocks" => &[("-c", true), ("--no-provenance", false), ("--provenance-full", false)],
         _ => return None,
     })
 }

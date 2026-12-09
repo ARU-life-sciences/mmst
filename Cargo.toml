@@ -1,11 +1,11 @@
 [package]
 name = "mmst"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.91"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
 license = "MIT"
-include = ["/src", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["/src", "/examples", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 repository = "https://github.com/ARU-life-sciences/mmst"
 documentation = "https://docs.rs/mmst"
 readme = "README.md"
@@ -19,10 +19,17 @@ bzip2 = "0.6"
 # them (without it, inflating is 10-30% slower and CRC-32 checks several times)
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 md-5 = "0.10"
+# the provenance record of the mm* tools (@PG and '@CO mm' in headers, '#mm' atop tables);
+# the command line only
+mm-io = "0.1"
 rayon = "1.10"
 # BGZF blocks (BAM) and gzip blocks (CRAM): a pure-Rust port of libdeflate, whole
 # blocks in and out, as htslib reads them
 zflate = "1.0"
+
+[build-dependencies]
+# records the git commit for the provenance record
+mm-io = "0.1"
 
 [profile.release]
 lto = "fat"

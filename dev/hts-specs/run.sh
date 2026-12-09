@@ -13,6 +13,8 @@
 # succeeds), samtools_fails (mmst succeeds), PANIC, TIMEOUT, OOM (mmst over 4 GB).
 # Only standard output and success/failure are compared; error messages are recorded.
 set -uo pipefail
+# outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
+export MM_NO_PROVENANCE=1
 T=$(realpath "$1"); M=$(realpath "$2"); OUT=$3; P=${4:-4}
 source /etc/profile.d/modules.sh
 module load samtools/1.20--h50ea8bc_0

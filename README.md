@@ -11,6 +11,8 @@ cargo add mmst        # the library
 cargo install mmst    # the mmst command
 ```
 
+mmst needs Rust 1.91 or later.
+
 ## Command line
 
 | Command | Output, as samtools gives it |
@@ -28,6 +30,8 @@ cargo install mmst    # the mmst command
 Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `blocks` need CRAM. `-j` sets threads (all cores by default). Mapped reads in CRAM need the reference (`-T`) for their bases, and `view` and `fastq` stop with an error without it (unless the file embeds it); a plain or BGZF FASTA with a `.fai` is read in place, and any other FASTA is loaded into memory.
 
 `mmst help COMMAND` (or `mmst COMMAND --help`) gives each command's options, output columns and examples; `mmst help performance` explains how to make mmst run fastest (threads in batch jobs, references, compressed output, network file systems).
+
+**Provenance.** As the other mm* tools do (through [mm-io](https://github.com/ARU-life-sciences/mmio)), mmst records how each output was made. SAM and CRAM headers get an `@PG` line for mmst, where samtools puts its own, and an `@CO mm {...}` line with the full record: version, git commit, command line, and each input with a fingerprint. Tables (`flagstat`, `idxstats`, `depth`, `contacts`, `blocks`) start with a `#mm {...}` line when written to a file, never in a pipe. FASTQ and `.crai` get none. `--no-provenance` or `MM_NO_PROVENANCE=1` turns it off (`view` also takes samtools' `--no-PG`); output is then byte-identical to samtools with `--no-PG`.
 
 ## Library
 
@@ -84,7 +88,7 @@ Backends are pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blo
 
 ## Validation
 
-**Byte-identical to samtools 1.20** (`view`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries):
+**Byte-identical to samtools 1.20** (`view`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries; without mmst's provenance record and samtools' `@PG`):
 - **Test suite:** synthetic reads (`tests/data/make.py`) covering every CIGAR operation, reference Ns, attached and detached mates, unmapped, secondary and supplementary records, and every tag type. They are written as CRAM 3.0 and as CRAM 3.1 in the normal, small and archive profiles.
 - **ToL Hi-C CRAMs:** 1.59M records from four pipeline generations, and a crumble-processed file.
 - **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.

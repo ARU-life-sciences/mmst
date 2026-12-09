@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 (Orleanesia) - 2026-12-09
+
+Fixes from the hts-specs test files, faster inflating with zflate, and the
+mm* provenance record. Needs Rust 1.91 or later (0.2.2: 1.88).
+
+The provenance record (mm-io 0.1), as in the other mm* tools:
+
+- SAM and CRAM headers get an `@PG` line for mmst, where samtools puts its
+  own (after the last `@PG`, chained to it with `PP`), and an `@CO mm {...}`
+  line at the end with the full record: version, git commit, command line,
+  and each input with a fingerprint (its size and the xxh3 of its first and
+  last MiB; `--provenance-full` hashes whole files). `view -h` and `-H` add
+  them in pipes too, as samtools adds its `@PG`; a CRAM written with `-o`
+  always carries them.
+- `flagstat`, `idxstats`, `depth`, `contacts` and `blocks` start with a
+  `#mm {...}` line when their output goes to a file (`> out.txt`), never into
+  a pipe or the terminal. `fastq` and `index` write none (FASTQ and `.crai`
+  have no place for it).
+- `--no-provenance`, or `MM_NO_PROVENANCE=1`, leaves it all out; `view` also
+  takes samtools' `--no-PG`. With either, output is byte-identical to
+  samtools' with `--no-PG`. `tests/provenance.rs` checks all of this, and the
+  `dev/` comparison scripts set `MM_NO_PROVENANCE=1`.
+- The library is unchanged: the record is the command line's.
 
 Fixes from the samtools/hts-specs test files, which are built to break decoders
 (`dev/hts-specs/`).
