@@ -1,6 +1,6 @@
 [package]
 name = "mmst"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.91"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
@@ -35,3 +35,19 @@ mm-io = "0.1"
 lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
+
+# the profile that dist builds release binaries with
+[profile.dist]
+inherits = "release"
+
+# Config for 'dist'
+[workspace.metadata.dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax); no Windows: reading a
+# reference on several threads needs positioned reads (pread)
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]

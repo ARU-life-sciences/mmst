@@ -35,7 +35,8 @@ fn sam_text(h: &mmst::SamHeader, recs: &[mmst::Record]) -> String {
     for r in recs {
         mmst::sam::format_record(&mut out, r, h);
     }
-    String::from_utf8(out).expect("utf8")
+    // lossy, so a failure shows the records (the bytes that are not UTF-8 replaced)
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// SAM records that htslib changes as it reads them (see HS-02..04), and what samtools 1.20
@@ -256,5 +257,46 @@ fn rf01_bgzf_reference_reads_as_plain_and_bad_blocks_are_errors() {
         let r = Fasta::open(&f).expect("open");
         let err = r.fetch("chrA", 0, 100, &mut Vec::new()).expect_err(case).to_string();
         assert!(err.contains(want), "{case}: {err}");
+    }
+}
+
+/// What samtools 1.20 prints for these reads written to CRAM, by samtools (MD and NM aside) or
+/// by mmst. b1, b2 and b3 have no qualities and a base CRAM stores whole: an IUPAC base, or A
+/// over the reference's R. q1 has qualities; s1 only ACGTN substitutions; c1 IUPAC bases in a
+/// soft clip and an insertion, which carry no quality; u1 is unmapped.
+const MA01_SAM: &str = "\
+b1\t0\tchr1\t1\t60\t20M\t*\t0\t0\tGCTARAGACAATTACATAAC\t*
+b2\t16\tchr1\t21\t60\t20M\t*\t0\t0\tATAYACGTCAGCACGKAACT\t*
+q1\t0\tchr1\t41\t60\t20M\t*\t0\t0\tTGTTGGCMCAGTGTGAATCG\tABCDEFGHIJKLMNOPQRST
+s1\t0\tchr1\t61\t60\t20M\t*\t0\t0\tCTNAAGGGTAAAGTAAGTGT\t*
+b3\t0\tchr1\t91\t60\t20M\t*\t0\t0\tCCTTTACTTGATGTGTCCAC\t*
+c1\t0\tchr1\t121\t60\t2S10M1I8M\t*\t0\t0\tWSTGGCATTTTTDATTACACT\t*
+u1\t4\t*\t0\t0\t*\t*\t0\t0\tACGTRYKMBDHVN\t*
+";
+
+/// MA-01 (found by mmat): a read without qualities (QUAL `*`) with a base CRAM stores whole,
+/// with its quality (a 'B' feature: an IUPAC base, or any base over an IUPAC reference base),
+/// was written without the flag saying its qualities are stored. Decoders then fill the other
+/// qualities with '?' (htslib's cram_decode.c, htsjdk): samtools and mmst read
+/// `???? ???????????????` back for b1. htslib's encoder always stores qualities in CRAM 3; mmst
+/// now stores them (0xFF, missing) for such reads, in CRAM 3.1 and 3.0.
+#[test]
+fn ma01_iupac_base_on_read_without_qualities_reads_back_as_star() {
+    use mmst::Source;
+    const REF: &[u8] = b"GCTAAAGACAATTACATAACATACACGTCAGCACGAAACTTGTTGGCCCAGTGTGAATCGCTTAAGGGTTAAGTAAGTGTGATGCATACGCCTTTACTTGRTGTGTCCACCCCATCGGACTGGCATTTTTATTACACTCAGAAACAGAACTCGGGTAATTTTGACAGGTCACGCAGAGGCGCGCCCTCCTGAAGTGCGTG";
+    let (fa, fai) = fasta_and_fai(&[("chr1", REF)]);
+    let fa_path = tmp_file("ma01.fa", &fa);
+    tmp_file("ma01.fa.fai", fai.as_bytes());
+    let fasta = mmst::Fasta::open(&fa_path).expect("reference");
+    let sam = tmp_file("ma01.sam", format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:200\n{MA01_SAM}").as_bytes());
+    for minor in [1, 0] {
+        let cram = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ma01.3{minor}.cram"));
+        let o = mmst::write::Options { minor, ..Default::default() };
+        mmst::write::convert(&sam, &cram, Some(&fasta), &o).expect("write CRAM");
+        let mut r = mmst::open(&cram).expect("open");
+        let h = r.header().clone();
+        let ctx = mmst::Context { header: Some(&h), reference: Some(&fasta), ..Default::default() };
+        let recs = r.records_with(&mmst::Want::all(), ctx).collect::<mmst::Result<Vec<_>>>().expect("read back");
+        assert_eq!(sam_text(&h, &recs), MA01_SAM, "CRAM 3.{minor}");
     }
 }

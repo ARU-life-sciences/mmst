@@ -668,6 +668,14 @@ fn encode_with(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refer
                 ));
             }
         }
+        // A base stored whole (a 'B' feature: one not ACGTN, or over a reference base that
+        // is not) carries a quality. A decoder meeting one on a read without stored qualities
+        // fills the others with '?' (htslib's cram_decode.c, htsjdk), so such a read stores its
+        // missing qualities (0xFF) as well, as htslib's encoder does (MA-01).
+        let fill_qual = !has_qual && feats.iter().any(|(_, f)| matches!(f, Feat::Base(..)));
+        if fill_qual {
+            cf |= 0x1;
+        }
         let (md, nm) = regen.finish();
         // Decoders write stored tags in order, then regenerated MD, then
         // regenerated NM, then RG from the read-group series. Tags are
@@ -824,6 +832,8 @@ fn encode_with(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refer
             st.int(ds::MQ, r.mapq as i32);
             if has_qual {
                 st.bytes(ds::QS, &r.qual);
+            } else if fill_qual {
+                st.bytes(ds::QS, &vec![0xFF; rl]);
             }
         } else {
             if rl > 0 {

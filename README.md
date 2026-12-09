@@ -11,7 +11,7 @@ cargo add mmst        # the library
 cargo install mmst    # the mmst command
 ```
 
-mmst needs Rust 1.91 or later.
+mmst needs Rust 1.91 or later. Binaries for Linux (x86_64) and macOS are on the [releases page](https://github.com/ARU-life-sciences/mmst/releases) from 0.2.4.
 
 ## Command line
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.4 (Dracontioides) - 2026-12-09
+
+A fix to CRAM writing, and release binaries.
+
+- CRAM writing: a read without qualities (QUAL `*`) whose bases include one
+  CRAM stores whole (an IUPAC base other than N, or any base over an IUPAC
+  base in the reference) now reads back with QUAL `*`. mmst stored that
+  base's quality without setting the flag saying the read's qualities are
+  stored, so samtools and mmst read `?` (Phred 30) for its other qualities.
+  Such reads now store their missing qualities too, as htslib does; other
+  reads are written as before. Found by mmat (MA-01 in `tests/regress.rs`).
+- GitHub releases now carry binaries for Linux (x86_64) and macOS (x86_64,
+  Apple silicon), built with cargo-dist.
+
 ## 0.2.3 (Orleanesia) - 2026-12-09
 
 Fixes from the hts-specs test files, faster inflating with zflate, and the
