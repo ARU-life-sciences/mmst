@@ -175,3 +175,86 @@ e\t4\t*\t0\t0\t*\t*\t0\t0\tTGCA\tIIII
         }
     }
 }
+
+/// A FASTA in lines of 60 bases and its `.fai`.
+fn fasta_and_fai(seqs: &[(&str, &[u8])]) -> (Vec<u8>, String) {
+    let (mut fa, mut fai) = (Vec::new(), String::new());
+    for (name, s) in seqs {
+        fa.extend_from_slice(format!(">{name}\n").as_bytes());
+        fai.push_str(&format!("{name}\t{}\t{}\t60\t61\n", s.len(), fa.len()));
+        for line in s.chunks(60) {
+            fa.extend_from_slice(line);
+            fa.push(b'\n');
+        }
+    }
+    (fa, fai)
+}
+
+/// RF-01: a BGZF reference block whose header gives it fewer bytes than its own header and
+/// trailer made `Fasta::fetch` panic (a slice out of range); it is an error now. Blocks are
+/// inflated with zflate, their sizes and CRCs checked, as for BAM. Fetches from the BGZF copy
+/// match the plain FASTA: short ones, and a whole sequence long enough to be inflated on
+/// several threads (256 blocks or more).
+#[test]
+fn rf01_bgzf_reference_reads_as_plain_and_bad_blocks_are_errors() {
+    use mmst::{Fasta, Reference};
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut bases = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGTN"[(x % 5) as usize]
+            })
+            .collect()
+    };
+    let (a, b) = (bases(17_500_000), bases(1_000));
+    let (fa, fai) = fasta_and_fai(&[("chrA", &a), ("chrB", &b)]);
+    let mut gz = Vec::new();
+    mmst::bgzf::compress(&fa, 1, &mut gz);
+    gz.extend_from_slice(mmst::bgzf::EOF);
+    let plain = tmp_file("rf01.fa", &fa);
+    tmp_file("rf01.fa.fai", fai.as_bytes());
+    let good = tmp_file("rf01.fa.gz", &gz);
+    tmp_file("rf01.fa.gz.fai", fai.as_bytes());
+    let (p, g) = (Fasta::open(&plain).expect("plain"), Fasta::open(&good).expect("BGZF"));
+    for (name, s, e) in
+        [("chrA", 0, 17_500_000), ("chrA", 1_234_567, 1_300_001), ("chrA", 65_270, 65_300), ("chrB", 0, 1_000), ("chrB", 999, 1_000)]
+    {
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        p.fetch(name, s, e, &mut u).expect("plain fetch");
+        g.fetch(name, s, e, &mut v).expect("BGZF fetch");
+        assert!(u.len() as u64 == e - s && u == v, "{name}:{s}-{e}");
+    }
+
+    // the blocks after the first, as a .gzi lists them, so that a bad first block is read
+    let bsize = |at: usize| u16::from_le_bytes([gz[at + 16], gz[at + 17]]) as usize + 1;
+    let (mut c, mut u, mut gzi) = (0, 0u64, Vec::new());
+    while c < gz.len() {
+        let n = bsize(c);
+        u += u32::from_le_bytes(gz[c + n - 4..c + n].try_into().expect("4 bytes")) as u64;
+        c += n;
+        if c < gz.len() {
+            gzi.push((c as u64, u));
+        }
+    }
+    let mut gzi_bytes = (gzi.len() as u64).to_le_bytes().to_vec();
+    for (c, u) in &gzi {
+        gzi_bytes.extend_from_slice(&c.to_le_bytes());
+        gzi_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let first = bsize(0);
+    let mut bad_crc = gz.clone();
+    bad_crc[first - 8] ^= 1;
+    let mut short = gz.clone();
+    short[16..18].copy_from_slice(&19u16.to_le_bytes());
+    for (case, bytes, want) in [("crc", &bad_crc, "CRC"), ("short", &short, "BGZF block")] {
+        let f = tmp_file(&format!("rf01_{case}.fa.gz"), bytes);
+        tmp_file(&format!("rf01_{case}.fa.gz.fai"), fai.as_bytes());
+        tmp_file(&format!("rf01_{case}.fa.gz.gzi"), &gzi_bytes);
+        let r = Fasta::open(&f).expect("open");
+        let err = r.fetch("chrA", 0, 100, &mut Vec::new()).expect_err(case).to_string();
+        assert!(err.contains(want), "{case}: {err}");
+    }
+}

@@ -45,9 +45,16 @@ Faster inflating, with zflate (a pure-Rust port of libdeflate).
   read any further members). `fastq` on a raw Hi-C CRAM uses 12% less CPU
   time; on mapped Hi-C and PacBio CRAMs the change is too small to see
   (`dev/read-time.sh`).
+- BGZF references (`.fa.gz` with a `.fai`) are inflated with zflate too
+  (about 1.6 times as fast in a profile), and each block's size and CRC are
+  now checked. A block whose header gave it fewer bytes than its own header
+  and trailer made `Fasta::fetch` panic; it is now an error (RF-01 in
+  `tests/regress.rs`, which also checks BGZF fetches against the plain
+  FASTA).
 - Output is unchanged: the same md5s on HiFi and Hi-C BAM and three ToL CRAMs,
   and the same results on all 801 hts-specs comparisons. zlib-rs still reads
-  gzip streams and FASTA references, and does all compressing.
+  gzip streams (SAM, and FASTA read whole: plain gzip, or BGZF without a
+  `.fai`), and does all compressing.
 - The minimum Rust version is now 1.91 (zflate needs it).
 
 ## 0.2.2 (Davilanthus) - 2026-12-03

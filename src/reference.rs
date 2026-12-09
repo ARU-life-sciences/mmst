@@ -297,15 +297,38 @@ fn scan_bgzf(p: &Path) -> Result<Vec<(u64, u64)>> {
     Ok(v)
 }
 
-/// One BGZF block, inflated.
-fn bgzf_block(f: &File, at: u64, plain: &mut Vec<u8>) -> Result<()> {
+/// The BGZF block at `at`, read into `comp` and inflated into `plain`.
+fn bgzf_block(f: &File, at: u64, d: &mut zflate::Decompressor, comp: &mut Vec<u8>, plain: &mut Vec<u8>) -> Result<()> {
     let mut h = [0u8; 18];
     read_exact_at(f, &mut h, at)?;
     let bsize = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
-    let mut comp = vec![0u8; bsize];
-    read_exact_at(f, &mut comp, at)?;
+    comp.resize(bsize, 0);
+    read_exact_at(f, comp, at)?;
+    inflate_block(d, comp, plain)
+}
+
+/// Inflates one whole BGZF block into `plain`, checking its size and CRC, as for BAM.
+fn inflate_block(d: &mut zflate::Decompressor, comp: &[u8], plain: &mut Vec<u8>) -> Result<()> {
+    let n = comp.len();
+    if n < 26 {
+        return fmt_err("BGZF block shorter than its header and trailer");
+    }
+    let crc = u32::from_le_bytes(comp[n - 8..n - 4].try_into().expect("4 bytes"));
+    let size = u32::from_le_bytes(comp[n - 4..].try_into().expect("4 bytes")) as usize;
+    if size > 65536 {
+        return fmt_err("BGZF block claims more than 64 KiB");
+    }
     plain.clear();
-    flate2::read::DeflateDecoder::new(&comp[18..bsize - 8]).read_to_end(plain)?;
+    plain.resize(size, 0);
+    let got = d
+        .deflate_decompress(&comp[18..n - 8], plain)
+        .map_err(|e| Error::Format(format!("BGZF block does not inflate: {e}")))?;
+    if got != size {
+        return fmt_err("BGZF block does not inflate to its stated size");
+    }
+    if zflate::crc32(0, plain) != crc {
+        return fmt_err("BGZF block fails its CRC check");
+    }
     Ok(())
 }
 
@@ -331,9 +354,10 @@ fn bgzf_read(f: &File, blocks: &[(u64, u64)], from: u64, to: u64) -> Result<Vec<
                     let (a, b) = (i + t * chunk, (i + (t + 1) * chunk).min(last));
                     sc.spawn(move || -> Result<Vec<u8>> {
                         let mut out = Vec::new();
-                        let mut plain = Vec::with_capacity(65536);
-                        for k in a..b {
-                            bgzf_block(f, blocks[k].0, &mut plain)?;
+                        let mut d = zflate::Decompressor::new();
+                        let (mut comp, mut plain) = (Vec::new(), Vec::new());
+                        for &(c, _) in blocks.iter().take(b).skip(a) {
+                            bgzf_block(f, c, &mut d, &mut comp, &mut plain)?;
                             out.extend_from_slice(&plain);
                         }
                         Ok(out)
@@ -357,19 +381,13 @@ fn bgzf_read(f: &File, blocks: &[(u64, u64)], from: u64, to: u64) -> Result<Vec<
     }
     let mut out = Vec::with_capacity((to - from) as usize);
     let mut skip = (from - blocks[i].1) as usize;
-    let mut h = [0u8; 18];
-    let mut comp = Vec::new();
-    let mut plain = Vec::with_capacity(65536);
+    let mut d = zflate::Decompressor::new();
+    let (mut comp, mut plain) = (Vec::new(), Vec::new());
     while (out.len() as u64) < to - from {
         let Some(&(c, _)) = blocks.get(i) else {
             return fmt_err("BGZF reference shorter than its index");
         };
-        read_exact_at(f, &mut h, c)?;
-        let bsize = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
-        comp.resize(bsize, 0);
-        read_exact_at(f, &mut comp, c)?;
-        plain.clear();
-        flate2::read::DeflateDecoder::new(&comp[18..bsize - 8]).read_to_end(&mut plain)?;
+        bgzf_block(f, c, &mut d, &mut comp, &mut plain)?;
         let want = (to - from) as usize - out.len();
         let take = (plain.len().saturating_sub(skip)).min(want);
         out.extend_from_slice(&plain[skip.min(plain.len())..skip.min(plain.len()) + take]);
