@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.5 (Micractinium) - 2026-12-14
+
+mm-io 0.2: the mm* tools' BGZF writer and run log; `view -n` with `-o`.
+
+- BGZF output (`fastq`'s `.gz`/`.bgz` files, `.crai`) is compressed with
+  libdeflate through `mmio::bgzf` (C, built by libdeflate-sys), not zlib-rs.
+  The text inside is unchanged; the compressed bytes differ. `-l` takes
+  libdeflate's levels, 0-12. `mmst::bgzf` keeps its functions, now on
+  mm-io's.
+- `fastq`'s default level is now 1, as samtools fastq's. On a raw Hi-C CRAM
+  (4.1 GB; `-1`/`-2`, 6 threads) the files are as small as 0.2.4's at its
+  default level 3 (+0.7%) and take 18% less time to write. At the same
+  level number libdeflate's files are smaller and slower to write than
+  zlib-rs's: 5% smaller and 10% slower at level 3, 38% and 28% at level 1.
+- The run log, on standard error, as in the other mm* tools: a start line
+  (command, threads, inputs and their sizes), steps, progress through the
+  input, and a summary with wall time, CPU time, cores used and peak memory.
+  `-v`/`-vv` show more, `--quiet` only warnings and errors (`-q` stays
+  samtools' MAPQ filter), `--log FILE` writes everything with times after
+  the provenance record; `MM_LOG` sets the level when no flag does. A failed
+  run prints the summary, then `mmst: error: ...`; a closed pipe (`| head`)
+  is still not an error. Standard output is unchanged.
+- `view -o OUT.cram -n N` writes the first N records (those -f/-F/-q keep);
+  it wrote them all. `view -n 0` printed the first byte of a record; it now
+  prints none. CL-01 in `tests/regress.rs`.
+- Errors opening or creating a file name it (`mmst: error: x.bam: No such
+  file or directory`).
+- `cram::Reader::position` and `bam::Reader::position`: how far into the
+  file a reader has got, for progress reports.
+
 ## 0.2.4 (Dracontioides) - 2026-12-09
 
 A fix to CRAM writing, and release binaries.

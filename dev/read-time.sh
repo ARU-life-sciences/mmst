@@ -7,6 +7,8 @@
 set -uo pipefail
 # outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
 export MM_NO_PROVENANCE=1
+# and no run log on stderr (mm-io 0.2): quiet, which shows only warnings and errors
+export MM_LOG=quiet
 O=$(realpath "$1"); N=$(realpath "$2"); R=$3; T=$4; shift 4
 tm=$(mktemp); trap 'rm -f "$tm"' EXIT
 echo "host $(hostname), $T threads, load $(cut -d' ' -f1-3 /proc/loadavg)"

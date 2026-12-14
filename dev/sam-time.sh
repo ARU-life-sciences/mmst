@@ -7,6 +7,8 @@
 set -uo pipefail
 # outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
 export MM_NO_PROVENANCE=1
+# and no run log on stderr (mm-io 0.2): quiet, which shows only warnings and errors
+export MM_LOG=quiet
 O=$(realpath "$1"); N=$(realpath "$2"); F=$3
 tm=$(mktemp); trap 'rm -f "$tm"' EXIT
 cat "$F" > /dev/null

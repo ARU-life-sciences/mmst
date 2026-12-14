@@ -345,6 +345,12 @@ impl<R: Read + std::io::Seek> Reader<R> {
         self.min_skip = bytes;
         self
     }
+
+    /// How far into the file the reader has got: the bytes read or skipped
+    /// from its start (for progress reports).
+    pub fn position(&mut self) -> Result<u64> {
+        Ok(self.r.stream_position()?)
+    }
 }
 
 struct ContainerHeader {

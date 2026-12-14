@@ -23,7 +23,7 @@ mmst needs Rust 1.91 or later. Binaries for Linux (x86_64) and macOS are on the 
 | `mmst flagstat FILE.cram` | `samtools flagstat` |
 | `mmst idxstats FILE.cram` | `samtools idxstats` |
 | `mmst depth FILE.cram [-w 10000] [-Q MAPQ] [-F 0x704]` | aligned bases and mean depth per window (BED; sums as `samtools bedcov -j`) |
-| `mmst fastq FILE.cram [-T REF.fa] [-o OUT \| -1 R1 -2 R2 [-0 OTHER]] [-l 3] [-n\|-N] [-F 0x900]` | `samtools fastq`: reverse-strand reads reverse-complemented, `/1` `/2` unless `-n` (or with `-1`/`-2` unless `-N`); `.gz`/`.bgz` outputs BGZF-compressed on all threads |
+| `mmst fastq FILE.cram [-T REF.fa] [-o OUT \| -1 R1 -2 R2 [-0 OTHER]] [-l 1] [-n\|-N] [-F 0x900]` | `samtools fastq`: reverse-strand reads reverse-complemented, `/1` `/2` unless `-n` (or with `-1`/`-2` unless `-N`); `.gz`/`.bgz` outputs BGZF-compressed on all threads |
 | `mmst contacts FILE.cram [-q 10] [--keep-dup] [--no-chimeric] [--summary]` | Hi-C contacts: `ref1 pos1 ref2 pos2` |
 | `mmst blocks FILE.cram [-c N]` | compression method and bytes per block content ID |
 
@@ -32,6 +32,8 @@ Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `bl
 `mmst help COMMAND` (or `mmst COMMAND --help`) gives each command's options, output columns and examples; `mmst help performance` explains how to make mmst run fastest (threads in batch jobs, references, compressed output, network file systems).
 
 **Provenance.** As the other mm* tools do (through [mm-io](https://github.com/ARU-life-sciences/mmio)), mmst records how each output was made. SAM and CRAM headers get an `@PG` line for mmst, where samtools puts its own, and an `@CO mm {...}` line with the full record: version, git commit, command line, and each input with a fingerprint. Tables (`flagstat`, `idxstats`, `depth`, `contacts`, `blocks`) start with a `#mm {...}` line when written to a file, never in a pipe. FASTQ and `.crai` get none. `--no-provenance` or `MM_NO_PROVENANCE=1` turns it off (`view` also takes samtools' `--no-PG`); output is then byte-identical to samtools with `--no-PG`.
+
+**Run log.** Also as the other mm* tools, mmst says on standard error what it is doing: a start line (command, threads, inputs and their sizes), steps (`wrote 521 records to aln.cram (36.5 kB)`), progress through the input for runs longer than 2 seconds (redrawn on a terminal, a line every 30 s in a file such as an LSF log), and a summary with wall time, CPU time, cores used and peak memory, the figure to size a job's memory from. A failed run prints the summary, then the error. Every command takes `-v` or `-vv` (more detail), `--quiet` (warnings and errors only; `-q` stays samtools' MAPQ filter) and `--log FILE` (everything, with times, after the provenance record); `MM_LOG=quiet` sets the level for a whole pipeline. Standard output is the same whatever the log does.
 
 ## Library
 
@@ -84,7 +86,7 @@ The library also provides:
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Backends are pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip and for compressing, and libbz2-rs-sys. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
+Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip, and libbz2-rs-sys. Writing BGZF (`fastq`'s `.gz` outputs, `.crai`) uses libdeflate, built from C, through the mm* tools' shared writer in mm-io; CRAM's gzip blocks are compressed with zlib-rs. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
 
 ## Validation
 

@@ -9,6 +9,8 @@
 set -uo pipefail
 # outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
 export MM_NO_PROVENANCE=1
+# and no run log on stderr (mm-io 0.2): quiet, which shows only warnings and errors
+export MM_LOG=quiet
 OLD=$(realpath "$1"); NEW=$(realpath "$2"); OUT=$3; W=$4; T=4
 export TMPDIR=/tmp
 source /etc/profile.d/modules.sh

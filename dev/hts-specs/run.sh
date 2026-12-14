@@ -15,6 +15,8 @@
 set -uo pipefail
 # outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
 export MM_NO_PROVENANCE=1
+# and no run log on stderr (mm-io 0.2): quiet, which shows only warnings and errors
+export MM_LOG=quiet
 T=$(realpath "$1"); M=$(realpath "$2"); OUT=$3; P=${4:-4}
 source /etc/profile.d/modules.sh
 module load samtools/1.20--h50ea8bc_0
@@ -55,7 +57,7 @@ one() {
       else spec=DIFF
       fi
     fi
-    mx=$(grep -v '^\s*$' "$d/m.err" | head -1 | cut -c1-160 | tr '\t' ' ')
+    mx=$(grep -v -e '^\s*$' -e '^mmst failed after ' "$d/m.err" | head -1 | cut -c1-160 | tr '\t' ' ')
     sx=$(grep -v '^\[M::' "$d/s.err" | grep -v '^\s*$' | head -1 | cut -c1-160 | tr '\t' ' ')
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rel" "$cmd" "$v" "$mrc" "$src" "$spec" "$mx" "$sx" "$diffl"
     rm -rf "$d"

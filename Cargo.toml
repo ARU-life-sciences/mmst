@@ -1,6 +1,6 @@
 [package]
 name = "mmst"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.91"
 description = "Minimal SAM/BAM/CRAM toolkit: fast pure-Rust CRAM decoding of only the fields you need"
@@ -19,9 +19,10 @@ bzip2 = "0.6"
 # them (without it, inflating is 10-30% slower and CRC-32 checks several times)
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 md-5 = "0.10"
-# the provenance record of the mm* tools (@PG and '@CO mm' in headers, '#mm' atop tables);
-# the command line only
-mm-io = "0.1"
+# the mm* tools' shared parts: the provenance record (@PG and '@CO mm' in headers, '#mm' atop
+# tables), run logging (start line, steps, progress, summary; --log FILE), and the BGZF writer
+# (feature "bgzf": libdeflate, built from C) for fastq's .gz output and .crai files
+mm-io = { version = "0.2", features = ["bgzf"] }
 rayon = "1.10"
 # BGZF blocks (BAM) and gzip blocks (CRAM): a pure-Rust port of libdeflate, whole
 # blocks in and out, as htslib reads them
@@ -29,7 +30,7 @@ zflate = "1.0"
 
 [build-dependencies]
 # records the git commit for the provenance record
-mm-io = "0.1"
+mm-io = "0.2"
 
 [profile.release]
 lto = "fat"

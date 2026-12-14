@@ -3,6 +3,10 @@
 //! independently, so output can be compressed on many threads and the
 //! pieces concatenated in order. Finish a file with [`EOF`].
 //!
+//! The blocks are compressed with libdeflate, through the mm* tools' shared
+//! writer ([`mmio::bgzf`]); for a whole file written from one thread,
+//! [`mmio::bgzf::ParWriter`] compresses on worker threads.
+//!
 //! ```
 //! let data = b"@r1\nACGT\n+\nFFFF\n".repeat(10_000);
 //! let mut gz = Vec::new();
@@ -14,42 +18,22 @@
 //! assert_eq!(back, data);
 //! ```
 
-use flate2::Compression;
-use std::io::Write;
-
 /// Uncompressed bytes per block (as bgzip: room for incompressible data).
-pub const BLOCK: usize = 0xff00;
+pub const BLOCK: usize = mmio::bgzf::BLOCK_DATA;
 
 /// The empty block that ends a BGZF file.
-pub const EOF: &[u8; 28] = b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+pub const EOF: &[u8; 28] = &mmio::bgzf::EOF;
 
-/// Appends `data` to `out` as BGZF blocks at `level` (0-9).
+/// Appends `data` to `out` as BGZF blocks of [`BLOCK`] bytes (the last one
+/// shorter) at `level`: libdeflate's, 0-12 (higher means 12). Up to 0.2.4
+/// this was zlib-rs, 0-9, whose sizes libdeflate's match within 0.2%, except
+/// at level 1, where libdeflate's files are about 40% smaller.
 pub fn compress(data: &[u8], level: u32, out: &mut Vec<u8>) {
-    for chunk in data.chunks(BLOCK) {
-        block(chunk, level, out);
-    }
+    mmio::bgzf::compress(data, level, out);
 }
 
-/// Appends one BGZF block holding `data` (at most [`BLOCK`] bytes).
+/// Appends one BGZF block holding `data` (at most [`BLOCK`] bytes) at
+/// `level`, as [`compress`].
 pub fn block(data: &[u8], level: u32, out: &mut Vec<u8>) {
-    debug_assert!(data.len() <= BLOCK);
-    let start = out.len();
-    out.extend_from_slice(&[0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0, 0, 0]);
-    let body = out.len();
-    let mut e = flate2::write::DeflateEncoder::new(std::mem::take(out), Compression::new(level.min(9)));
-    e.write_all(data).expect("writing to memory");
-    *out = e.finish().expect("writing to memory");
-    if out.len() - body > 65536 - 26 {
-        // incompressible: store it
-        out.truncate(body);
-        let mut e = flate2::write::DeflateEncoder::new(std::mem::take(out), Compression::none());
-        e.write_all(data).expect("writing to memory");
-        *out = e.finish().expect("writing to memory");
-    }
-    let mut crc = flate2::Crc::new();
-    crc.update(data);
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    let bsize = (out.len() - start - 1) as u16;
-    out[start + 16..start + 18].copy_from_slice(&bsize.to_le_bytes());
+    mmio::bgzf::Compressor::new(level).block(data, out);
 }

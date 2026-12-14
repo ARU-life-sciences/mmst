@@ -37,6 +37,15 @@ line, inputs with fingerprints); tables written to a file (not a pipe) start
 with '#mm {...}'. FASTQ and indexes get none. --no-provenance, or
 MM_NO_PROVENANCE=1, leaves it out; view also takes samtools' --no-PG.
 
+Run log (as all mm* tools), on standard error: a start line (command,
+threads, inputs and their sizes), steps, progress through the input, and a
+summary with wall time, CPU time and peak memory. Every command takes:
+  -v, -vv       also details; also debug lines
+  --quiet       warnings and errors only (-q is samtools' MAPQ filter)
+  --log FILE    everything, with times, into FILE (after the provenance record)
+MM_LOG=quiet|verbose|debug sets the level when there is no flag, and
+MM_PROGRESS=never turns progress off.
+
 More:
   mmst help COMMAND        options, output and examples (or: mmst COMMAND --help)
   mmst help performance    how to make mmst run fastest
@@ -191,7 +200,8 @@ Options:
   -N          with -1/-2: add /1 and /2 (left off by default there, as
               samtools does)
   -F FLAGS    skip records with any of FLAGS (default 0x900)
-  -l LEVEL    compression level of .gz/.bgz outputs, 0-9 (default 3)
+  -l LEVEL    compression level of .gz/.bgz outputs, libdeflate's 0-12 (default 1,
+              as samtools fastq)
   -j N        threads (default: all cores)
 
 Outputs whose names end in .gz or .bgz are written as BGZF (any gzip reader
@@ -330,6 +340,23 @@ pub fn page(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// Options every command takes: the run log's, and --no-provenance (for fastq and index, which
+/// write no record, it leaves the record out of the --log file).
+pub const COMMON: &[(&str, bool)] = &[
+    ("-v", false),
+    ("-vv", false),
+    ("--verbose", false),
+    ("--quiet", false),
+    ("--log", true),
+    ("--no-provenance", false),
+];
+
+/// The run log's options, shown under every command's help page.
+pub const RUN_LOG_OPTIONS: &str = "Run log (on standard error; see mmst --help):
+  -v, -vv       also details; also debug lines
+  --quiet       warnings and errors only, and the summary of a run that fails
+  --log FILE    everything, with times, into FILE";
 
 /// A command's options: (name, takes a value).
 pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {

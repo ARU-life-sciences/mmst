@@ -359,6 +359,15 @@ impl<R: Read> Reader<R> {
     }
 }
 
+impl<R: Read + std::io::Seek> Reader<R> {
+    /// How far into the file the reader has got: the compressed bytes read
+    /// from its start, up to a few batches ahead of the records handed out
+    /// (for progress reports).
+    pub fn position(&mut self) -> Result<u64> {
+        Ok(self.r.stream_position()?)
+    }
+}
+
 fn le_i32(b: &[u8], at: usize) -> i32 {
     i32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
 }

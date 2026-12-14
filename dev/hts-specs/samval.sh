@@ -10,6 +10,8 @@
 set -uo pipefail
 # outputs are compared byte for byte (with samtools --no-PG, or another build): no provenance
 export MM_NO_PROVENANCE=1
+# and no run log on stderr (mm-io 0.2): quiet, which shows only warnings and errors
+export MM_LOG=quiet
 T=$(realpath "$1"); M=$(realpath "$2"); SV=$(realpath "$3"); OUT=$4
 source /etc/profile.d/modules.sh
 module load samtools/1.20--h50ea8bc_0

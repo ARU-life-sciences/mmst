@@ -3,6 +3,7 @@
 use mmst::cram::Want;
 use mmst::hic::{ContactOptions, contacts};
 use std::collections::BTreeMap;
+use mmio::log::{step, Unit};
 use std::io::{BufWriter, Write};
 use std::process::exit;
 
@@ -29,6 +30,7 @@ fn main() {
             match args.get(1) {
                 None => println!("{}", help::OVERVIEW),
                 Some(t) => match help::page(t) {
+                    Some(p) if help::spec(t).is_some() => println!("{p}\n\n{}", help::RUN_LOG_OPTIONS),
                     Some(p) => println!("{p}"),
                     None => die(&format!("no help on '{t}'; commands: view flagstat idxstats depth fastq index contacts blocks; or: mmst help performance")),
                 },
@@ -44,7 +46,7 @@ fn main() {
     let page = help::page(cmd).expect("every command has a page");
     // view's -h is samtools' "with header"; elsewhere it is help
     if args.iter().any(|a| a == "--help" || (a == "-h" && cmd != "view")) {
-        println!("{page}");
+        println!("{page}\n\n{}", help::RUN_LOG_OPTIONS);
         return;
     }
     // options against the command's list; the rest is FILE and regions
@@ -54,7 +56,7 @@ fn main() {
     while i < args.len() {
         let a = args[i].as_str();
         if a.starts_with('-') && a != "-" {
-            let Some(&(name, value)) = spec.iter().find(|(n, _)| *n == a) else {
+            let Some(&(name, value)) = spec.iter().chain(help::COMMON).find(|(n, _)| *n == a) else {
                 die(&format!("{cmd}: unknown option {a} (mmst {cmd} --help lists them)"));
             };
             let v = if value {
@@ -97,10 +99,13 @@ fn main() {
         prov = prov.input(t);
     }
     let prov = &prov;
-    let res = match cmd {
-        "view" => view(
-            file,
-            &ViewOpts {
+    // Every option is checked before the run log starts, so a usage error prints only itself.
+    let job: Box<dyn FnOnce() -> mmst::Result<()> + '_> = match cmd {
+        "view" => {
+            if opt("-o").is_some_and(|o| !o.ends_with(".cram")) {
+                die("-o writes CRAM (OUT.cram); SAM goes to stdout");
+            }
+            let o = ViewOpts {
                 reference: opt("-T").map(String::from),
                 header: flag("-h"),
                 header_only: flag("-H"),
@@ -123,38 +128,35 @@ fn main() {
                 min_mapq: opt("-q")
                     .map(|n| n.parse().unwrap_or_else(|_| die("bad -q")))
                     .unwrap_or(0),
-            },
-            prov,
-        ),
-        "contacts" => run_contacts(
-            file,
-            ContactOptions {
+            };
+            Box::new(move || view(file, &o, prov))
+        }
+        "contacts" => {
+            let o = ContactOptions {
                 min_mapq: opt("-q")
                     .map(|q| q.parse().unwrap_or_else(|_| die("bad -q")))
                     .unwrap_or(10),
                 keep_duplicates: flag("--keep-dup"),
                 chimeric: !flag("--no-chimeric"),
                 ..Default::default()
-            },
-            flag("--summary"),
-            prov,
-        ),
-        "flagstat" => flagstat(file, prov),
-        "idxstats" => idxstats(file, prov),
-        "depth" => depth(
-            file,
-            opt("-w")
+            };
+            let summary = flag("--summary");
+            Box::new(move || run_contacts(file, o, summary, prov))
+        }
+        "flagstat" => Box::new(move || flagstat(file, prov)),
+        "idxstats" => Box::new(move || idxstats(file, prov)),
+        "depth" => {
+            let window = opt("-w")
                 .map(|n| n.parse().unwrap_or_else(|_| die("bad -w")))
-                .unwrap_or(10_000),
-            opt("-Q")
+                .unwrap_or(10_000);
+            let min_mapq = opt("-Q")
                 .map(|n| n.parse().unwrap_or_else(|_| die("bad -Q")))
-                .unwrap_or(0),
-            opt("-F").map(parse_flags).unwrap_or(0x704),
-            prov,
-        ),
-        "fastq" => fastq(
-            file,
-            &FastqOpts {
+                .unwrap_or(0);
+            let exclude = opt("-F").map(parse_flags).unwrap_or(0x704);
+            Box::new(move || depth(file, window, min_mapq, exclude, prov))
+        }
+        "fastq" => {
+            let o = FastqOpts {
                 reference: opt("-T"),
                 // as samtools: /1 /2 unless -n, but not when reads 1 and 2
                 // go to their own files, unless -N
@@ -164,41 +166,76 @@ fn main() {
                 read1: opt("-1"),
                 read2: opt("-2"),
                 other: opt("-0"),
+                // as samtools fastq (-c 1); libdeflate's level 1 is as small as zlib's 3
                 level: opt("-l")
                     .map(|n| n.parse().unwrap_or_else(|_| die("bad -l")))
-                    .unwrap_or(3),
-            },
-        ),
+                    .unwrap_or(1),
+            };
+            Box::new(move || fastq(file, &o))
+        }
         "index" => {
-            let t0 = std::time::Instant::now();
-            mmst::index::build(file).and_then(|c| {
-                c.write(
-                    opt("-o")
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("{file}.crai")),
-                )?;
-                eprintln!(
-                    "mmst: {} index lines in {:.1}s",
-                    c.0.len(),
-                    t0.elapsed().as_secs_f64()
-                );
+            let out = opt("-o")
+                .map(String::from)
+                .unwrap_or_else(|| format!("{file}.crai"));
+            Box::new(move || {
+                let c = mmst::index::build(file)?;
+                c.write(&out).map_err(naming(&out))?;
+                step!("wrote {} index lines to {out}", c.0.len());
                 Ok(())
             })
         }
-        "blocks" => blocks(
-            file,
-            opt("-c")
+        "blocks" => {
+            let limit = opt("-c")
                 .map(|n| n.parse().unwrap_or(usize::MAX))
-                .unwrap_or(usize::MAX),
-            prov,
-        ),
+                .unwrap_or(usize::MAX);
+            Box::new(move || blocks(file, limit, prov))
+        }
         _ => unreachable!("commands are checked above"),
     };
-    match res {
-        Err(mmst::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(e) => die(&e.to_string()),
+    // The run log (mmio): the start line, steps, progress and the summary, on stderr; -v/-vv,
+    // --quiet (-q is samtools' MAPQ filter) or MM_LOG set the level; --log FILE gets everything.
+    let verbose: u8 = given
+        .iter()
+        .map(|(n, _)| match *n {
+            "-v" | "--verbose" => 1,
+            "-vv" => 2,
+            _ => 0,
+        })
+        .sum();
+    // data on stdout: no redrawn progress line on the terminal it goes to
+    let to_stdout = match cmd {
+        "view" => opt("-o").is_none(),
+        "fastq" => ["-o", "-1", "-2", "-0"].iter().all(|o| opt(o).is_none()),
+        _ => false,
+    };
+    let mut cfg = mmio::log::config!()
+        .command(cmd)
+        .level(mmio::log::Level::from_flags(verbose, flag("--quiet")))
+        .log_file(opt("--log").map(std::path::Path::new))
+        .threads(rayon::current_num_threads())
+        .data_to_stdout(to_stdout)
+        .input(file);
+    if let Some(t) = opt("-T") {
+        cfg = cfg.input(t);
+    }
+    // the --log file starts with the provenance record: the output's, or (fastq, index) its own
+    cfg = if prov.is_on() {
+        cfg.provenance(prov)
+    } else {
+        cfg.no_provenance(flag("--no-provenance") || flag("--no-PG"))
+    };
+    let run = mmio::log::init(cfg).unwrap_or_else(|e| die(&e.to_string()));
+    match job() {
+        // | head: not an error (the summary still shows)
+        Err(mmst::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => run.exit(0),
+        Err(e) => run.fail(e),
         Ok(()) => {}
     }
+}
+
+/// An error in the use of a command found once it runs (an unknown region, say).
+fn usage_error(msg: String) -> mmst::Error {
+    mmst::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
 }
 
 struct ViewOpts {
@@ -220,15 +257,12 @@ struct ViewOpts {
 
 /// Converts any input to CRAM, encoding containers on all threads.
 fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
-    use mmst::Source;
-    let t0 = std::time::Instant::now();
-    let r = open_any(file)?;
-    let mut header = r.header().clone();
+    let mut r = Input::open(file)?;
     // a CRAM file always gets the record (unless it is off)
     if prov.is_on() {
-        header.text = with_provenance(&header.text, prov);
+        r.header.text = with_provenance(&r.header.text, prov);
     }
-    let mut r = Headed { inner: r, header: header.clone() };
+    let header = r.header.clone();
     let fasta = open_ref(o.reference.as_deref())?;
     let reference = fasta.as_ref().map(|f| f as &dyn mmst::Reference);
     let prefix = std::path::Path::new(file)
@@ -246,16 +280,94 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> m
         minor: o.minor,
         level: o.level,
     };
-    let out_file = BufWriter::with_capacity(4 << 20, std::fs::File::create(out)?);
-    let (n, index) = mmst::write::convert_with(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec))?;
+    let out_file = BufWriter::with_capacity(4 << 20, create(out)?);
+    step!("writing {out} (CRAM 3.{})", o.minor);
+    let (n, index) = if o.limit < u64::MAX {
+        convert_first(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec), o.limit)?
+    } else {
+        mmst::write::convert_with(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec))?
+    };
+    r.finish();
+    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    step!("wrote {} records to {out} ({})", mmio::log::fmt::count(n), mmio::log::fmt::bytes(size));
     if o.write_index {
-        index.write(format!("{out}.crai"))?;
+        let crai = format!("{out}.crai");
+        index.write(&crai).map_err(naming(&crai))?;
+        step!("wrote {out}.crai");
     }
-    eprintln!(
-        "mmst: wrote {n} records to {out} in {:.1}s",
-        t0.elapsed().as_secs_f64()
-    );
     Ok(())
+}
+
+/// `view -o OUT.cram -n N`: the first N records `keep` passes, in file order (CL-01; up to 0.2.4
+/// `-n` was ignored with `-o`). `convert_with` encodes containers before it knows how many records
+/// came before them, so this reads chunks in batches, decodes and filters each batch on all
+/// threads, takes records in order up to N, and encodes the containers they make on all threads.
+/// Containers are the input's, as `convert_with`'s, so the output is the same for any number
+/// of threads.
+fn convert_first<S: mmst::Source>(
+    input: &mut S,
+    ctx: &mmst::Context,
+    out: impl Write,
+    o: &mmst::write::Options,
+    keep: impl Fn(&mmst::Record) -> bool + Sync,
+    limit: u64,
+) -> mmst::Result<(u64, mmst::index::Crai)> {
+    use rayon::prelude::*;
+    let header = input.header().clone();
+    let want = Want::all();
+    let mut w = mmst::write::Writer::with_options(out, &header, o)?;
+    // the first container teaches the encoder which codecs suit each block
+    let mut enc = mmst::write::Encoder::new(*o);
+    let mut learned = false;
+    let mut n = 0u64;
+    let batch = 2 * rayon::current_num_threads();
+    let mut chunks = Vec::with_capacity(batch);
+    while n < limit {
+        chunks.clear();
+        while chunks.len() < batch {
+            match input.next_chunk(&want)? {
+                Some(c) => chunks.push(c),
+                None => break,
+            }
+        }
+        let last = chunks.len() < batch;
+        let groups = chunks
+            .par_iter()
+            .map(|c| {
+                let mut recs = mmst::Records::new();
+                S::decode(c, &want, ctx, &mut recs)?;
+                Ok(recs.iter().filter(|r| keep(r)).cloned().collect::<Vec<_>>())
+            })
+            .collect::<mmst::Result<Vec<_>>>()?;
+        let mut take = Vec::new();
+        for mut g in groups {
+            if n >= limit {
+                break;
+            }
+            g.truncate((limit - n).min(g.len() as u64) as usize);
+            n += g.len() as u64;
+            if !g.is_empty() {
+                take.push(g);
+            }
+        }
+        let mut rest = &take[..];
+        if !learned && let Some((first, more)) = take.split_first() {
+            w.write(enc.learn(first, &header, ctx.reference)?)?;
+            learned = true;
+            rest = more;
+        }
+        let encoded = rest
+            .par_iter()
+            .map(|g| enc.encode(g, &header, ctx.reference))
+            .collect::<mmst::Result<Vec<_>>>()?;
+        for e in encoded {
+            w.write(e)?;
+        }
+        if last {
+            break;
+        }
+    }
+    Ok((n, w.finish()?))
 }
 
 impl ViewOpts {
@@ -268,7 +380,20 @@ impl ViewOpts {
 }
 
 fn open_ref(path: Option<&str>) -> mmst::Result<Option<mmst::Fasta>> {
-    path.map(mmst::Fasta::open).transpose()
+    path.map(|p| mmst::Fasta::open(p).map_err(naming(p))).transpose()
+}
+
+/// An I/O error from opening or creating `path`, with the path in its message.
+fn naming(path: &str) -> impl Fn(mmst::Error) -> mmst::Error + '_ {
+    move |e| match e {
+        mmst::Error::Io(e) => mmst::Error::Io(std::io::Error::new(e.kind(), format!("{path}: {e}"))),
+        e => e,
+    }
+}
+
+/// Creates the output file `path`, naming it in an error.
+fn create(path: &str) -> mmst::Result<std::fs::File> {
+    std::fs::File::create(path).map_err(|e| naming(path)(e.into()))
 }
 
 /// Starts a table with the provenance line (`#mm {json}`), when it is on and stdout is a file:
@@ -302,36 +427,70 @@ fn with_provenance(text: &str, prov: &mmio::Provenance) -> String {
     t
 }
 
-/// A reader whose header is replaced (with provenance added): the CRAM writer takes the header
-/// it writes from its input.
-struct Headed<S> {
-    inner: S,
+/// The input as the commands read it: its header (the CRAM writer takes the header it writes
+/// from its input, so provenance is added here), with progress through the file in the run log.
+/// CRAM and BAM count the file's bytes read or skipped; SAM the bytes of its lines, of a known
+/// total only when it is not gzip-compressed.
+struct Input {
+    inner: mmst::AnyReader,
     header: mmst::SamHeader,
+    progress: mmio::log::Progress,
+    at: u64,
 }
 
-impl<S: mmst::Source> mmst::Source for Headed<S> {
-    type Chunk = S::Chunk;
+impl Input {
+    fn open(file: &str) -> mmst::Result<Self> {
+        use mmst::Source;
+        let inner = open_any(file)?;
+        let header = inner.header().clone();
+        let size = std::fs::metadata(file).map_err(|e| naming(file)(e.into()))?.len();
+        let gz = || {
+            let mut magic = [0u8; 2];
+            use std::io::Read;
+            std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b]
+        };
+        let total = match inner {
+            mmst::AnyReader::Sam(_) if gz() => None,
+            _ => Some(size),
+        };
+        let progress = mmio::log::progress("reading", total, Unit::Bytes);
+        Ok(Input { inner, header, progress, at: 0 })
+    }
+
+    /// Ends the progress line (at -v: "reading done: … in …").
+    fn finish(self) {
+        self.progress.finish();
+    }
+}
+
+impl mmst::Source for Input {
+    type Chunk = mmst::source::AnyChunk;
     fn header(&self) -> &mmst::SamHeader {
         &self.header
     }
     fn next_chunk(&mut self, want: &Want) -> mmst::Result<Option<Self::Chunk>> {
-        self.inner.next_chunk(want)
+        let chunk = self.inner.next_chunk(want)?;
+        let at = match (&mut self.inner, &chunk) {
+            (mmst::AnyReader::Cram(r), _) => r.position()?,
+            (mmst::AnyReader::Bam(r), _) => r.position()?,
+            (mmst::AnyReader::Sam(_), Some(mmst::source::AnyChunk::Sam(c))) => self.at + c.lines.len() as u64,
+            _ => self.at,
+        };
+        self.progress.add(at.saturating_sub(self.at));
+        self.at = self.at.max(at);
+        Ok(chunk)
     }
     fn decode(chunk: &Self::Chunk, want: &Want, ctx: &mmst::Context, out: &mut mmst::Records) -> mmst::Result<()> {
-        S::decode(chunk, want, ctx, out)
+        mmst::AnyReader::decode(chunk, want, ctx, out)
     }
 }
 
 fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
-    use mmst::Source;
     if let Some(out) = &o.out {
-        if !out.ends_with(".cram") {
-            die("-o writes CRAM (OUT.cram); SAM goes to stdout");
-        }
         return write_cram(file, out, o, prov);
     }
-    let mut r = open_any(file)?;
-    let header = r.header().clone();
+    let mut r = Input::open(file)?;
+    let header = r.header.clone();
     let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
     if o.header || o.header_only {
         // mmst's @PG goes into pipes too, as samtools' does (--no-PG leaves it out)
@@ -358,14 +517,14 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     };
     let want = Want::all();
     if !o.regions.is_empty() {
-        let mmst::AnyReader::Cram(r) = &mut r else {
-            die("regions need a CRAM file and its .crai index");
+        let mmst::AnyReader::Cram(r) = &mut r.inner else {
+            return Err(usage_error("regions need a CRAM file and its .crai index".into()));
         };
         let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
         let mut n = 0u64;
         for reg in &o.regions {
             let Some(region) = mmst::index::Region::parse(reg, &header) else {
-                die(&format!("unknown region {reg}"));
+                return Err(usage_error(format!("unknown region {reg}")));
             };
             let mut out = Vec::new();
             let mut res = Ok(());
@@ -403,13 +562,15 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
         },
         |(out, k)| {
             let keep = if n + k > o.limit {
-                // cut at the limit-th line
+                // cut after the (limit - n)-th line: none for -n 0 (which printed a record's
+                // first byte up to 0.2.4, CL-01)
+                let need = o.limit - n;
                 let mut lines = 0;
                 let cut = out.iter().position(|&b| {
                     lines += (b == b'\n') as u64;
-                    lines == o.limit - n
+                    lines == need
                 });
-                &out[..cut.map_or(out.len(), |i| i + 1)]
+                if need == 0 { &out[..0] } else { &out[..cut.map_or(out.len(), |i| i + 1)] }
             } else {
                 &out[..]
             };
@@ -421,6 +582,7 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
             n < o.limit
         },
     )?;
+    r.finish();
     if let Some(e) = err {
         if e.kind() != std::io::ErrorKind::BrokenPipe {
             return Err(e.into());
@@ -435,7 +597,7 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
 
 /// Opens a CRAM; MMST_MIN_SKIP (bytes) tunes skipping of unneeded blocks.
 fn open(file: &str) -> mmst::Result<mmst::Reader<std::io::BufReader<std::fs::File>>> {
-    let r = mmst::open_cram(file)?;
+    let r = mmst::open_cram(file).map_err(naming(file))?;
     Ok(
         match std::env::var("MMST_MIN_SKIP")
             .ok()
@@ -449,7 +611,7 @@ fn open(file: &str) -> mmst::Result<mmst::Reader<std::io::BufReader<std::fs::Fil
 
 /// Opens a CRAM, BAM or SAM file.
 fn open_any(file: &str) -> mmst::Result<mmst::AnyReader> {
-    Ok(match mmst::open(file)? {
+    Ok(match mmst::open(file).map_err(naming(file))? {
         mmst::AnyReader::Cram(_) => mmst::AnyReader::Cram(open(file)?),
         other => other,
     })
@@ -473,9 +635,8 @@ fn fold<T: Send + Default>(
     per: impl Fn(&[mmst::Record], &mmst::SamHeader) -> T + Sync,
     merge: impl Fn(&mut T, T) + Sync,
 ) -> mmst::Result<(T, mmst::SamHeader)> {
-    use mmst::Source;
-    let mut r = open_any(file)?;
-    let header = r.header().clone();
+    let mut r = Input::open(file)?;
+    let header = r.header.clone();
     let fasta = open_ref(reference)?;
     let ctx = mmst::Context {
         header: Some(&header),
@@ -494,6 +655,7 @@ fn fold<T: Send + Default>(
             true
         },
     )?;
+    r.finish();
     Ok((acc.into_inner().expect("lock"), header))
 }
 
@@ -588,7 +750,7 @@ impl Out {
                 bgzf: false,
             },
             Some(p) => Out {
-                w: Box::new(BufWriter::with_capacity(1 << 20, std::fs::File::create(p)?)),
+                w: Box::new(BufWriter::with_capacity(1 << 20, create(p)?)),
                 bgzf: p.ends_with(".gz") || p.ends_with(".bgz"),
             },
         })
@@ -603,9 +765,8 @@ impl Out {
 }
 
 fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
-    use mmst::Source;
-    let mut r = open_any(file)?;
-    let header = r.header().clone();
+    let mut r = Input::open(file)?;
+    let header = r.header.clone();
     let fasta = open_ref(o.reference)?;
     let prefix = std::path::Path::new(file)
         .file_name()
@@ -698,6 +859,7 @@ fn fastq(file: &str, o: &FastqOpts) -> mmst::Result<()> {
             true
         },
     )?;
+    r.finish();
     if let Some(e) = err {
         return Err(e.into());
     }
@@ -799,7 +961,6 @@ fn fastq_pick<'a>(group: &[&'a mmst::Record]) -> [Option<&'a mmst::Record>; 3] {
 fn run_contacts(file: &str, o: ContactOptions, summary: bool, prov: &mmio::Provenance) -> mmst::Result<()> {
     let mut r = open(file)?;
     let names: Vec<String> = r.header.refs.iter().map(|x| x.0.clone()).collect();
-    let t0 = std::time::Instant::now();
     let mut w = BufWriter::new(std::io::stdout().lock());
     if !summary {
         stamp(&mut w, prov)?;
@@ -818,8 +979,8 @@ fn run_contacts(file: &str, o: ContactOptions, summary: bool, prov: &mmio::Prove
         }
     })?;
     w.flush()?;
-    eprintln!(
-        "mmst: {} containers, {} records, {} primary ({} paired), {} duplicates, {} below MAPQ, {} pair + {} chimeric contacts in {:.1}s",
+    step!(
+        "{} containers, {} records, {} primary ({} paired), {} duplicates, {} below MAPQ, {} pair + {} chimeric contacts",
         st.containers,
         st.records,
         st.primary,
@@ -828,13 +989,15 @@ fn run_contacts(file: &str, o: ContactOptions, summary: bool, prov: &mmio::Prove
         st.low_mapq,
         st.pair_contacts,
         st.chimeric_contacts,
-        t0.elapsed().as_secs_f64()
     );
     Ok(())
 }
 
 fn blocks(file: &str, limit: usize, prov: &mmio::Provenance) -> mmst::Result<()> {
     let mut r = open(file)?;
+    let total = std::fs::metadata(file)?.len();
+    let progress = mmio::log::progress("reading", Some(total), Unit::Bytes);
+    let mut at = 0;
     // content id -> (method -> (blocks, compressed bytes, raw bytes))
     let mut m: BTreeMap<(u8, i32), BTreeMap<&'static str, (u64, u64, u64)>> = BTreeMap::new();
     let mut seen = 0;
@@ -843,6 +1006,9 @@ fn blocks(file: &str, limit: usize, prov: &mmio::Provenance) -> mmst::Result<()>
             break;
         }
         seen += 1;
+        let now = r.position()?;
+        progress.add(now.saturating_sub(at));
+        at = now;
         let mut cur = mmst::io::Cursor::new(&c.data);
         while !cur.is_empty() {
             let b = mmst::block::read_block(&mut cur, true)?;
@@ -856,6 +1022,7 @@ fn blocks(file: &str, limit: usize, prov: &mmio::Provenance) -> mmst::Result<()>
             e.2 += b.raw_size as u64;
         }
     }
+    progress.finish();
     let mut w = BufWriter::new(std::io::stdout().lock());
     stamp(&mut w, prov)?;
     writeln!(w, "type\tcontent_id\tmethod\tblocks\tbytes\traw_bytes")?;

@@ -300,3 +300,62 @@ fn ma01_iupac_base_on_read_without_qualities_reads_back_as_star() {
         assert_eq!(sam_text(&h, &recs), MA01_SAM, "CRAM 3.{minor}");
     }
 }
+
+/// CL-01 (found in the mm-io 0.2 check, 2026-12-14): `view -o OUT.cram -n N` wrote every record,
+/// though `-n` means "stop after N records" (it did for SAM, where `-n 0` printed the first byte
+/// of a record, found by this test). Now the CRAM holds the first N
+/// records that -f/-F/-q keep, in file order, the same bytes for any number of threads. The input
+/// here has 75 containers of 7 records, so cuts fall inside containers and across the batches of
+/// containers decoded together (2 per thread).
+#[test]
+fn cl01_view_n_limits_the_records_written_to_cram() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let fa = dir.join("ref.fa");
+    let fasta = mmst::Fasta::open(&fa).expect("reference");
+    let (h, recs) = {
+        use mmst::Source;
+        let mut r = mmst::open(dir.join("v30.bam")).expect("open");
+        let h = r.header().clone();
+        let ctx = mmst::Context { header: Some(&h), reference: Some(&fasta), ..Default::default() };
+        let recs = r.records_with(&mmst::Want::all(), ctx).collect::<mmst::Result<Vec<_>>>().expect("read");
+        (h, recs)
+    };
+    assert_eq!(recs.len(), 521);
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let input = tmp.join("cl01.in.cram");
+    let o = mmst::write::Options::default();
+    let mut w = mmst::write::Writer::with_options(std::fs::File::create(&input).unwrap(), &h, &o).unwrap();
+    for c in recs.chunks(7) {
+        w.write(mmst::write::encode(c, &h, Some(&fasta), &o).expect("encode")).expect("write");
+    }
+    w.finish().expect("finish");
+    let mmst = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(args)
+            .env("MM_LOG", "quiet")
+            .env_remove("MM_NO_PROVENANCE")
+            .output()
+            .expect("run mmst");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let (input, fa) = (input.to_str().unwrap(), fa.to_str().unwrap());
+    for filter in [&[][..], &["-q", "30"], &["-F", "0x10"]] {
+        for n in ["0", "1", "10", "100", "520", "521", "600"] {
+            // the SAM path's -n: the records wanted
+            let want = mmst(&[&["view", input, "-T", fa, "-n", n][..], filter].concat());
+            let mut bytes = None;
+            for j in ["1", "4"] {
+                let out = tmp.join(format!("cl01.{j}.cram"));
+                let out_s = out.to_str().unwrap();
+                mmst(&[&["view", input, "-T", fa, "-n", n, "-j", j, "-o", out_s, "--no-PG", "--write-index"][..], filter].concat());
+                let got = mmst(&["view", out_s, "-T", fa]);
+                assert_eq!(got, want, "-n {n} {filter:?} -j {j}");
+                let b = std::fs::read(&out).unwrap();
+                assert_eq!(*bytes.get_or_insert_with(|| b.clone()), b, "-n {n} {filter:?}: -j 1 and -j {j} differ");
+                let index = mmst::index::Crai::read(format!("{out_s}.crai")).expect("crai").to_text();
+                assert_eq!(index, mmst::index::build(&out).expect("index").to_text());
+            }
+        }
+    }
+}
