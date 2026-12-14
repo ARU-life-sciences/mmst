@@ -207,3 +207,44 @@ fn crai_written_by_index_holds_samtools_lines() {
     assert_eq!(gunzip(&ours), gunzip(&theirs));
     assert_eq!(&ours[ours.len() - 28..], mmst::bgzf::EOF);
 }
+
+/// RL-01 (mm-io 0.2.1's note, 2026-12-14): `--log FILE` naming an input truncated it before it
+/// was read: in 0.2.5, `flagstat x.bam --log x.bam` left x.bam holding the log. mm-io 0.2.1's
+/// `init` refuses a log file that is an input (the file, or the reference given to -T), by its
+/// path, a symlink or a hard link, and the input is left as it was.
+#[test]
+fn rl01_a_log_file_that_is_an_input_is_refused_and_the_input_kept() {
+    let dir = tmp("rl01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bam = dir.join("x.bam");
+    let fa = dir.join("ref.fa");
+    std::fs::copy(data("v30.bam"), &bam).unwrap();
+    std::fs::copy(data("ref.fa"), &fa).unwrap();
+    std::fs::copy(data("ref.fa.fai"), dir.join("ref.fa.fai")).unwrap();
+    std::os::unix::fs::symlink(&bam, dir.join("sym.bam")).unwrap();
+    std::fs::hard_link(&bam, dir.join("hard.bam")).unwrap();
+    let (b, f) = (bam.to_str().unwrap(), fa.to_str().unwrap());
+    let (bam_bytes, fa_bytes) = (std::fs::read(&bam).unwrap(), std::fs::read(&fa).unwrap());
+    let sym = dir.join("sym.bam");
+    let hard = dir.join("hard.bam");
+    for (args, log) in [
+        (vec!["flagstat", b], b),
+        (vec!["flagstat", b], sym.to_str().unwrap()),
+        (vec!["flagstat", b], hard.to_str().unwrap()),
+        (vec!["view", b, "-T", f], f),
+        (vec!["flagstat", b, "--no-provenance"], b),
+    ] {
+        let (o, err) = run(mmst(&[&args[..], &["--log", log]].concat()));
+        assert!(!o.status.success(), "{args:?} --log {log}: not refused\n{err}");
+        assert!(o.stdout.is_empty(), "{args:?} --log {log}: wrote output");
+        assert!(err.contains("is also an input") && err.contains("not overwriting it"), "{args:?} --log {log}: {err}");
+        assert_eq!(std::fs::read(&bam).unwrap(), bam_bytes, "{args:?} --log {log}: x.bam changed");
+        assert_eq!(std::fs::read(&fa).unwrap(), fa_bytes, "{args:?} --log {log}: ref.fa changed");
+    }
+    // a log file beside the input is still written
+    let log = dir.join("run.log");
+    let (o, err) = run(mmst(&["flagstat", b, "--log", log.to_str().unwrap()]));
+    assert!(o.status.success(), "{err}");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("mmst done in"));
+}

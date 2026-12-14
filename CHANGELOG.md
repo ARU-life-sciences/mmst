@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.6 (Arberella) - 2026-12-14
+
+A fix to the run log: `--log FILE` naming an input no longer overwrites it.
+
+- In 0.2.5, `--log` given the path of an input (the file read, or the
+  reference given to `-T`) truncated that input and wrote the log into it
+  before it was read: `mmst flagstat x.bam --log x.bam` left x.bam holding
+  the log. mm-io 0.2.1 refuses such a log file, also through a symlink or a
+  hard link, and the input is left as it was. RL-01 in `tests/runlog.rs`.
+
 ## 0.2.5 (Micractinium) - 2026-12-14
 
 mm-io 0.2: the mm* tools' BGZF writer and run log; `view -n` with `-o`.
