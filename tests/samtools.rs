@@ -326,3 +326,285 @@ fn convert_round_trip_and_parallel_count() {
     assert_eq!(count.into_inner(), want.len());
     std::fs::remove_file(&path).ok();
 }
+
+// BAM writing, against samtools 1.20's `view -b --no-PG`: expected.bam is its BAM of v30.cram,
+// v30.bam its own BAM-to-BAM output, expected.edge.bam its BAM of edge.sam.gz (edge.py: every
+// tag type and B subtype, the tags htslib takes beyond the spec, CIGARs of more than 65,535
+// operations, a read of 300,000 bases, ...). Compressed bytes depend on libdeflate's version, so
+// the blocks are compared inflated, one by one: that checks the layout as well as the bytes.
+
+/// mmst's exit status, standard output and standard error for `args`, run quietly.
+fn mmst_run(args: &[&str]) -> (bool, Vec<u8>, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+        .args(args)
+        .env("MM_LOG", "quiet")
+        .env_remove("MM_NO_PROVENANCE")
+        .output()
+        .expect("run mmst");
+    (out.status.success(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// mmst's standard output for `args`, which must succeed.
+fn mmst_ok(args: &[&str]) -> Vec<u8> {
+    let (ok, out, err) = mmst_run(args);
+    assert!(ok, "{args:?}: {err}");
+    out
+}
+
+/// A BGZF file's blocks: compressed address and inflated bytes of each.
+fn bgzf_blocks(b: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        assert_eq!(&b[at..at + 4], b"\x1f\x8b\x08\x04", "BGZF block at {at}");
+        let size = usize::from(u16::from_le_bytes([b[at + 16], b[at + 17]])) + 1;
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&b[at..at + size]), &mut data).expect("inflate");
+        out.push((at as u64, data));
+        at += size;
+    }
+    out
+}
+
+fn inflated_blocks(b: &[u8]) -> Vec<Vec<u8>> {
+    bgzf_blocks(b).into_iter().map(|(_, d)| d).collect()
+}
+
+/// The inflated blocks after the header's (which htslib ends with a block of its own).
+fn record_blocks(blocks: &[Vec<u8>]) -> &[Vec<u8>] {
+    let all = blocks.concat();
+    let u32_at = |i: usize| u32::from_le_bytes(all[i..i + 4].try_into().unwrap()) as usize;
+    let mut at = 8 + u32_at(4);
+    let n_ref = u32_at(at);
+    at += 4;
+    for _ in 0..n_ref {
+        at += 8 + u32_at(at);
+    }
+    let (mut i, mut len) = (0, 0);
+    while len < at {
+        len += blocks[i].len();
+        i += 1;
+    }
+    assert_eq!(len, at, "the header ends a block");
+    &blocks[i..]
+}
+
+fn tmp(name: &str) -> String {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name).to_str().expect("UTF-8 path").to_string()
+}
+
+/// Input, samtools' BAM of it (for the CRAM 3.1 files, of v30.cram: their headers differ in
+/// samtools' @PG lines, so only the blocks after the header are compared).
+const BAM_CASES: [(&str, &str); 6] = [
+    ("v30.cram", "expected.bam"),
+    ("v31_normal.cram", "expected.bam"),
+    ("v31_small.cram", "expected.bam"),
+    ("v31_archive.cram", "expected.bam"),
+    ("v30.bam", "v30.bam"),
+    ("edge.sam.gz", "expected.edge.bam"),
+];
+
+#[test]
+fn bam_matches_samtools() {
+    let fa = data("ref.fa");
+    let fa = fa.to_str().unwrap();
+    for (input, expected) in BAM_CASES {
+        let want = inflated_blocks(&std::fs::read(data(expected)).expect("expected BAM"));
+        assert!(want.last().is_some_and(Vec::is_empty), "{expected}: EOF block");
+        let path = data(input);
+        let input_path = path.to_str().unwrap();
+        for level in [None, Some("-u"), Some("-1")] {
+            let mut first: Option<Vec<u8>> = None;
+            for j in ["1", "3", "8"] {
+                let out = tmp(&format!("bam_{input}_{j}.bam"));
+                let mut args = vec!["view", input_path, "-T", fa, "-j", j, "--no-PG", "-o", &out];
+                args.extend(level);
+                mmst_ok(&args);
+                let got = std::fs::read(&out).expect("output");
+                let blocks = inflated_blocks(&got);
+                if input.starts_with("v31") {
+                    assert!(record_blocks(&blocks) == record_blocks(&want), "{input} {level:?} -j {j}: not samtools' blocks");
+                    let header = mmst_ok(&["view", input_path, "-H", "--no-PG"]);
+                    assert!(mmst_ok(&["view", &out, "-H", "--no-PG"]) == header, "{input}: header");
+                } else {
+                    assert!(blocks == want, "{input} {level:?} -j {j}: not samtools' blocks");
+                }
+                if level == Some("-u") {
+                    // stored blocks (BFINAL, BTYPE 00), as samtools view -u writes them
+                    assert!(bgzf_blocks(&got).iter().all(|(at, d)| d.is_empty() || got[*at as usize + 18] == 1), "{input} -u");
+                }
+                // the same file for any number of threads
+                assert!(*first.get_or_insert_with(|| got.clone()) == got, "{input} {level:?}: -j 1 and -j {j} differ");
+                std::fs::remove_file(&out).ok();
+            }
+        }
+    }
+}
+
+#[test]
+fn bam_from_the_library_matches_samtools() {
+    use mmst::bam::write::{Options, convert};
+    for (input, expected) in [("edge.sam.gz", "expected.edge.bam"), ("v30.bam", "v30.bam")] {
+        let want = inflated_blocks(&std::fs::read(data(expected)).unwrap());
+        let out = tmp(&format!("lib_{input}.bam"));
+        let n = convert(data(input), &out, None, &Options::default()).expect("convert");
+        assert!(inflated_blocks(&std::fs::read(&out).unwrap()) == want, "{input}");
+        assert_eq!(n as usize, any_records(&data(input), &Want::all()).1.len());
+        std::fs::remove_file(&out).ok();
+    }
+    let fasta = Fasta::open(data("ref.fa")).unwrap();
+    let out = tmp("lib_v30.cram.bam");
+    convert(data("v30.cram"), &out, Some(&fasta), &Options { level: 1, threads: 2, offsets: false }).expect("convert");
+    assert!(inflated_blocks(&std::fs::read(&out).unwrap()) == inflated_blocks(&std::fs::read(data("expected.bam")).unwrap()));
+    std::fs::remove_file(&out).ok();
+}
+
+/// The writer's placements (the hook for a BAI/CSI builder) say where each record is.
+#[test]
+fn bam_writer_places_every_record() {
+    use mmst::bam::write::{Options, Writer};
+    for input in ["v30.bam", "edge.sam.gz"] {
+        let (h, recs) = any_records(&data(input), &Want::all());
+        for threads in [1, 4] {
+            let o = Options { threads, offsets: true, ..Default::default() };
+            let mut w = Writer::new(Vec::new(), &h, &o).expect("writer");
+            let mut placed = Vec::new();
+            for r in &recs {
+                w.write_record(r).expect("write");
+                w.drain_placed(&mut placed);
+            }
+            w.finish().expect("finish");
+            w.drain_placed(&mut placed);
+            let bytes = w.into_inner().expect("the output");
+            assert_eq!(placed.len(), recs.len(), "{input}");
+            let blocks = bgzf_blocks(&bytes);
+            let inflated: Vec<u8> = blocks.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+            // virtual offset -> offset in the inflated stream
+            let at = |v: u64| {
+                let i = blocks.iter().position(|(a, _)| *a == v >> 16).expect("a block's address");
+                blocks[..i].iter().map(|(_, d)| d.len()).sum::<usize>() + (v & 0xffff) as usize
+            };
+            for (k, (p, r)) in placed.iter().zip(&recs).enumerate() {
+                let (s, e) = (at(p.start), at(p.stop));
+                let rec = &inflated[s..e];
+                assert_eq!(u32::from_le_bytes(rec[..4].try_into().unwrap()) as usize + 4, rec.len(), "{input} record {k}");
+                assert_eq!(i32::from_le_bytes(rec[4..8].try_into().unwrap()), r.ref_id);
+                assert_eq!(i64::from(i32::from_le_bytes(rec[8..12].try_into().unwrap())), r.pos - 1);
+                assert_eq!((p.ref_id, p.beg, p.mapped), (r.ref_id, r.pos - 1, r.flag & 4 == 0), "{input} record {k}");
+                assert!(p.end > p.beg, "{input} record {k}: end");
+                if let Some(next) = placed.get(k + 1) {
+                    // the next record starts where this one stops, or at the start of a new block
+                    assert!(next.start == p.stop || (next.start & 0xffff == 0 && at(next.start) == e), "{input} record {k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bam_filters_limits_regions_and_header_only_as_sam() {
+    let fa = data("ref.fa");
+    let fa = fa.to_str().unwrap();
+    let out = tmp("filters.bam");
+    for input in ["v30.cram", "v30.bam", "edge.sam.gz"] {
+        let p = data(input);
+        let p = p.to_str().unwrap();
+        let mut cases: Vec<Vec<&str>> = vec![
+            vec![],
+            vec!["-q", "30"],
+            vec!["-F", "0x10"],
+            vec!["-f", "0x40", "-F", "0x900"],
+            vec!["-f", "4"],
+            vec!["-n", "0"],
+            vec!["-n", "10"],
+            vec!["-n", "100", "-q", "1"],
+            vec!["-H"],
+        ];
+        if input == "v30.cram" {
+            cases.extend([vec!["chrA:2000-2600"], vec!["chrB", "chrA:1-100", "-n", "5"], vec!["*"]]);
+        }
+        for args in cases {
+            let sam = mmst_ok(&[&["view", p, "-T", fa, "-h", "--no-PG"][..], &args].concat());
+            mmst_ok(&[&["view", p, "-T", fa, "--no-PG", "-o", &out][..], &args].concat());
+            let back = mmst_ok(&["view", &out, "-h", "--no-PG"]);
+            assert!(sam == back, "{input} {args:?}: the BAM reads back as other records");
+        }
+    }
+    std::fs::remove_file(&out).ok();
+}
+
+/// samtools view's choice of format: -O, then -b or -C (the last), then the -o file's
+/// extension (any case), else SAM, but BAM with -u or -1 or to standard output.
+#[test]
+fn view_output_format_rules() {
+    let (p, fa) = (data("v30.bam"), data("ref.fa"));
+    let (p, fa) = (p.to_str().unwrap(), fa.to_str().unwrap());
+    let kind = |b: &[u8]| -> &str {
+        if b.starts_with(b"CRAM") {
+            "cram"
+        } else if b.starts_with(b"\x1f\x8b") {
+            if inflated_blocks(b).concat().starts_with(b"BAM\x01") { "bam" } else { "gzip" }
+        } else if b.first().is_some_and(u8::is_ascii_alphanumeric) || b.starts_with(b"@") {
+            "sam"
+        } else {
+            "?"
+        }
+    };
+    let file = |name: &str, args: &[&str]| {
+        let out = tmp(name);
+        mmst_ok(&[&["view", p, "-T", fa, "-o", &out, "--no-PG"][..], args].concat());
+        let b = std::fs::read(&out).unwrap();
+        std::fs::remove_file(&out).ok();
+        b
+    };
+    let sam = mmst_ok(&["view", p]);
+    for (name, args, want) in [
+        ("f.bam", &[][..], "bam"),
+        ("f.BAM", &[], "bam"),
+        ("f.cram", &[], "cram"),
+        ("f.sam", &[], "sam"),
+        ("f.out", &[], "sam"),
+        ("f.out", &["-u"], "bam"),
+        ("f.out", &["-1"], "bam"),
+        ("f.out", &["-b"], "bam"),
+        ("f.out", &["-b", "-C"], "cram"),
+        ("f.cram", &["-C", "-b"], "bam"),
+        ("f.sam", &["-O", "BAM"], "bam"),
+        ("f.bam", &["--output-fmt", "sam"], "sam"),
+        ("f.bam", &["-O", "cram"], "cram"),
+    ] {
+        let b = file(name, args);
+        assert_eq!(kind(&b), want, "-o {name} {args:?}");
+        if want == "sam" {
+            assert!(b == sam, "-o {name} {args:?}: SAM as on standard output");
+        }
+    }
+    for (args, want) in [(&["-b"][..], "bam"), (&["-u"], "bam"), (&["-1"], "bam"), (&["-O", "bam"], "bam"), (&[], "sam"), (&["-o", "-", "-b"], "bam")] {
+        assert_eq!(kind(&mmst_ok(&[&["view", p, "--no-PG"][..], args].concat())), want, "{args:?} to standard output");
+    }
+    // levels: -1, -l 1 and -O bam,level=1 are the same; -O bam,level=6 is samtools' default
+    let default = file("d.bam", &[]);
+    assert!(file("l1.bam", &["-1"]) == file("l1b.bam", &["-l", "1"]));
+    assert!(file("l1.bam", &["-1"]) == file("l1c.bam", &["-O", "bam,level=1"]));
+    assert!(file("l6.bam", &["-O", "bam,level=6"]) == default);
+    assert!(file("l7.bam", &["-l", "7"]) == default);
+    assert!(file("l0.bam", &["-l", "0"]) == file("u.bam", &["-u"]));
+    // with provenance, the BAM header has mmst's @PG line, as SAM and CRAM do
+    let out = tmp("prov.bam");
+    mmst_ok(&["view", p, "-o", &out]);
+    let h = String::from_utf8(mmst_ok(&["view", &out, "-H"])).unwrap();
+    assert!(h.contains("\tPN:mmst\t") && h.contains("@CO\tmm {"), "{h}");
+    std::fs::remove_file(&out).ok();
+    // errors
+    for (args, msg) in [
+        (&["-o", "x.sam.gz"][..], "gzipped SAM"),
+        (&["-b", "--write-index"], "output file"),
+        (&["-O", "fastq"], "sam, bam or cram"),
+        (&["-O", "bam,nthreads=2"], "level=N"),
+        (&["-o", "x.fq.gz"], "mmst fastq"),
+        (&["-o", "x.FASTA", "-u"], "mmst fastq"),
+    ] {
+        let (ok, _, err) = mmst_run(&[&["view", p][..], args].concat());
+        assert!(!ok && err.contains(msg), "{args:?}: {err}");
+    }
+}

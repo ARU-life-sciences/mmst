@@ -522,21 +522,28 @@ pub fn decode_chunk(chunk: &Chunk, want: &crate::Want, out: &mut crate::Records)
 
 /// Appends a SAM text tag to a BAM-layout buffer (integers in the
 /// smallest type, as htslib).
+///
+/// As htslib 1.20's `aux_parse`: types `a`, `c` and `C` are read as `A`, `I` as `i`, and `d`
+/// (a double) is taken; an integer written with a minus sign gets a signed type, `-0` too;
+/// floats are read as doubles and then rounded to single precision (`strtod`; rounding the text
+/// straight to single precision differs where the double falls on a halfway point); and a B
+/// array with a value its subtype cannot hold takes the smallest subtype that holds them all
+/// (see [`push_b_array`]).
 fn push_tag(aux: &mut Vec<u8>, name: [u8; 2], ty: u8, v: &[u8]) -> Option<()> {
     let s = std::str::from_utf8(v).ok()?;
     aux.extend_from_slice(&name);
     match ty {
-        b'A' => {
+        b'A' | b'a' | b'c' | b'C' => {
             aux.push(b'A');
             aux.push(*v.first()?);
         }
-        b'i' => {
+        b'i' | b'I' => {
             let x: i64 = s.parse().ok()?;
             // htslib: a negative value must fit int32, any other uint32
             if x < i64::from(i32::MIN) || x > i64::from(u32::MAX) {
                 return None;
             }
-            if x < 0 {
+            if s.starts_with('-') {
                 if x >= -128 {
                     aux.push(b'c');
                     aux.push(x as i8 as u8);
@@ -560,7 +567,11 @@ fn push_tag(aux: &mut Vec<u8>, name: [u8; 2], ty: u8, v: &[u8]) -> Option<()> {
         }
         b'f' => {
             aux.push(b'f');
-            aux.extend_from_slice(&s.parse::<f32>().ok()?.to_le_bytes());
+            aux.extend_from_slice(&(s.parse::<f64>().ok()? as f32).to_le_bytes());
+        }
+        b'd' => {
+            aux.push(b'd');
+            aux.extend_from_slice(&s.parse::<f64>().ok()?.to_le_bytes());
         }
         b'Z' | b'H' => {
             if ty == b'H' && !v.len().is_multiple_of(2) {
@@ -572,25 +583,77 @@ fn push_tag(aux: &mut Vec<u8>, name: [u8; 2], ty: u8, v: &[u8]) -> Option<()> {
         }
         b'B' => {
             let mut it = s.split(',');
-            let sub = it.next()?.as_bytes().first().copied()?;
-            let vals: Vec<&str> = it.collect();
-            aux.push(b'B');
-            aux.push(sub);
-            aux.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-            for x in vals {
-                match sub {
-                    b'c' => aux.push(x.parse::<i8>().ok()? as u8),
-                    b'C' => aux.push(x.parse::<u8>().ok()?),
-                    b's' => aux.extend_from_slice(&x.parse::<i16>().ok()?.to_le_bytes()),
-                    b'S' => aux.extend_from_slice(&x.parse::<u16>().ok()?.to_le_bytes()),
-                    b'i' => aux.extend_from_slice(&x.parse::<i32>().ok()?.to_le_bytes()),
-                    b'I' => aux.extend_from_slice(&x.parse::<u32>().ok()?.to_le_bytes()),
-                    b'f' => aux.extend_from_slice(&x.parse::<f32>().ok()?.to_le_bytes()),
-                    _ => return None,
-                }
-            }
+            let sub = it.next()?.as_bytes();
+            // the subtype is one letter, then a comma or the end
+            let [sub] = *sub else { return None };
+            push_b_array(aux, sub, &it.collect::<Vec<_>>())?;
         }
         _ => return None,
+    }
+    Some(())
+}
+
+/// Appends a B array (from its `B`) as htslib 1.20's `sam_parse_B_vals` reads it: an empty
+/// value is 0; when a value does not fit the subtype (or an unsigned subtype has a negative
+/// one), the array takes the smallest subtype that holds them all, counting from 0: c, s or i
+/// when one is negative, else C (up to 254 only, as htslib), S or I. Floats are read as
+/// doubles, then rounded.
+fn push_b_array(aux: &mut Vec<u8>, sub: u8, vals: &[&str]) -> Option<()> {
+    aux.push(b'B');
+    let count = u32::try_from(vals.len()).ok()?.to_le_bytes();
+    if sub == b'f' {
+        aux.push(b'f');
+        aux.extend_from_slice(&count);
+        for x in vals {
+            let v = if x.is_empty() { 0.0 } else { x.parse::<f64>().ok()? };
+            aux.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        return Some(());
+    }
+    let range = |sub: u8| -> Option<(i64, i64)> {
+        Some(match sub {
+            b'c' => (-128, 127),
+            b'C' => (0, 255),
+            b's' => (-32768, 32767),
+            b'S' => (0, 65535),
+            b'i' => (i32::MIN.into(), i32::MAX.into()),
+            b'I' => (0, u32::MAX.into()),
+            _ => return None,
+        })
+    };
+    let v: Vec<i64> = vals.iter().map(|x| if x.is_empty() { Some(0) } else { x.parse().ok() }).collect::<Option<_>>()?;
+    // an unsigned subtype takes no minus sign, not even on 0
+    let fits = |sub: u8| {
+        range(sub).is_some_and(|(lo, hi)| v.iter().all(|x| (lo..=hi).contains(x)) && (lo < 0 || !vals.iter().any(|x| x.starts_with('-'))))
+    };
+    range(sub)?;
+    let sub = if fits(sub) {
+        sub
+    } else {
+        let (min, max) = (v.iter().fold(0, |a, &x| a.min(x)), v.iter().fold(0, |a, &x| a.max(x)));
+        let within = |lo: i64, hi: i64| min >= lo && max <= hi;
+        match () {
+            _ if min < 0 && within(-128, 127) => b'c',
+            _ if min < 0 && within(-32768, 32767) => b's',
+            _ if min < 0 && within(i32::MIN.into(), i32::MAX.into()) => b'i',
+            _ if min >= 0 && max < 255 => b'C',
+            _ if min >= 0 && max <= 65535 => b'S',
+            _ if min >= 0 && max <= u32::MAX.into() => b'I',
+            _ => return None,
+        }
+    };
+    // htslib retypes once: `-0` in an unsigned array, retyped unsigned, is an error there
+    if !fits(sub) {
+        return None;
+    }
+    aux.push(sub);
+    aux.extend_from_slice(&count);
+    for x in v {
+        match sub {
+            b'c' | b'C' => aux.push(x as u8),
+            b's' | b'S' => aux.extend_from_slice(&(x as u16).to_le_bytes()),
+            _ => aux.extend_from_slice(&(x as u32).to_le_bytes()),
+        }
     }
     Some(())
 }

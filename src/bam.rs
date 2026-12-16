@@ -11,6 +11,12 @@
 //! chunks with their records' offsets (for indexing:
 //! [`crate::hts_index`]), and [`Reader::seek_virtual`] moves to a record
 //! (for region queries).
+//!
+//! Writing BAM, as samtools writes it, is in [`write`](mod@write) ([`Writer`]).
+
+pub mod write;
+
+pub use write::Writer;
 
 use crate::cram::{Context, Records, SamHeader, Want};
 use crate::error::{Error, Result, fmt_err};
@@ -96,6 +102,8 @@ pub struct Reader<R: Read> {
     skip: usize,
     /// The SAM header (text, and the reference list BAM stores).
     pub header: SamHeader,
+    /// the header text as stored (`l_text` bytes)
+    text: Vec<u8>,
 }
 
 /// Whole BAM records, still in their binary form.
@@ -427,6 +435,7 @@ impl<R: Read> Reader<R> {
             stopped: false,
             skip: 0,
             header: SamHeader::default(),
+            text: Vec::new(),
         };
         s.fill(12)?;
         if s.pending.get(..4) != Some(b"BAM\x01") {
@@ -434,7 +443,8 @@ impl<R: Read> Reader<R> {
         }
         let l_text = i32::from_le_bytes(s.pending[4..8].try_into().expect("4 bytes")).max(0) as usize;
         s.fill(8 + l_text + 4)?;
-        let text = String::from_utf8_lossy(&s.pending[8..8 + l_text]).trim_end_matches('\0').to_string();
+        s.text = s.pending[8..8 + l_text].to_vec();
+        let text = String::from_utf8_lossy(&s.text).trim_end_matches('\0').to_string();
         let mut at = 8 + l_text;
         let n_ref = i32::from_le_bytes(s.pending[at..at + 4].try_into().expect("4 bytes")).max(0) as usize;
         at += 4;
@@ -458,6 +468,14 @@ impl<R: Read> Reader<R> {
         header.refs = refs;
         s.header = header;
         Ok(s)
+    }
+
+    /// The header text exactly as the file stores it (its `l_text` bytes),
+    /// which [`Reader::header`] holds without NUL padding at the end and
+    /// with any bytes that are not UTF-8 replaced. samtools writes these
+    /// bytes back when it does not change the header (`view -b --no-PG`).
+    pub fn header_bytes(&self) -> &[u8] {
+        &self.text
     }
 
     /// Inflates blocks one at a time until `n` bytes are pending.

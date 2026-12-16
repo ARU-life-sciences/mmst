@@ -106,10 +106,43 @@ fn main() {
     // Every option is checked before the run log starts, so a usage error prints only itself.
     let job: Box<dyn FnOnce() -> mmst::Result<()> + '_> = match cmd {
         "view" => {
-            // with -c, -o names the file the count goes to (as samtools)
-            if !flag("-c") && opt("-o").is_some_and(|o| !o.ends_with(".cram")) {
-                die("-o writes CRAM (OUT.cram); SAM goes to stdout");
+            // '-o -' is standard output, as in samtools; -o OUT##idx##INDEX names the index
+            // --write-index writes (as htslib, which takes the format from OUT); with -c, -o
+            // names the file the count goes to
+            let out = opt("-o").filter(|&o| o != "-");
+            let (out, index_name) = match out.and_then(|o| o.split_once("##idx##")) {
+                Some((o, i)) if !flag("-c") => (Some(o), Some(i)),
+                _ => (out, None),
+            };
+            let format = if flag("-c") { Format::Sam } else { view_format(&given, out).unwrap_or_else(|e| die(&e)) };
+            // writing CRAM took every record whatever the regions, up to 0.2.7 (WC-01)
+            if format == Format::Cram && !regions.is_empty() {
+                die("mmst does not write regions to CRAM yet (it would write every record): write them as BAM (-o OUT.bam) or SAM");
             }
+            // as samtools: OUT.crai for CRAM, OUT.csi for BAM (a .bai when INDEX ends .bai)
+            let write_index = match (flag("--write-index"), format, out) {
+                (false, ..) => None,
+                (true, Format::Cram | Format::Bam, Some(o)) => Some(index_name.map_or_else(
+                    || format!("{o}.{}", if format == Format::Cram { "crai" } else { "csi" }),
+                    String::from,
+                )),
+                _ => die("--write-index needs a CRAM or BAM output file (-o OUT.cram, -o OUT.bam)"),
+            };
+            // the last of -l, -u and -1; else a level from -O FMT,level=N (for BAM a zlib
+            // level, as in samtools, which htslib maps to libdeflate's)
+            let level = given
+                .iter()
+                .rev()
+                .find_map(|&(n, v)| match n {
+                    "-l" => Some(v.and_then(|l| l.parse().ok()).unwrap_or_else(|| die("bad -l"))),
+                    "-u" => Some(0),
+                    "-1" => Some(1),
+                    _ => None,
+                })
+                .or_else(|| {
+                    let l = fmt_level(&given).unwrap_or_else(|e| die(&e));
+                    if format == Format::Bam { l.map(mmst::bam::write::level_from_zlib) } else { l }
+                });
             let o = ViewOpts {
                 count: flag("-c"),
                 reference: opt("-T").map(String::from),
@@ -119,11 +152,10 @@ fn main() {
                     .map(|n| n.parse().unwrap_or_else(|_| die("bad -n")))
                     .unwrap_or(u64::MAX),
                 regions,
-                out: opt("-o").map(String::from),
-                write_index: flag("--write-index"),
-                level: opt("-l")
-                    .map(|n| n.parse().unwrap_or_else(|_| die("bad -l")))
-                    .unwrap_or(5),
+                out: out.map(String::from),
+                format,
+                write_index,
+                level,
                 minor: match opt("--cram-version") {
                     None | Some("3.1") => 1,
                     Some("3.0") => 0,
@@ -222,7 +254,7 @@ fn main() {
         .sum();
     // data on stdout: no redrawn progress line on the terminal it goes to
     let to_stdout = match cmd {
-        "view" => opt("-o").is_none(),
+        "view" => opt("-o").is_none_or(|o| o == "-"),
         "tabix" => tabix_queries(&given, positional.len()),
         "fastq" => ["-o", "-1", "-2", "-0"].iter().all(|o| opt(o).is_none()),
         _ => false,
@@ -507,8 +539,12 @@ struct ViewOpts {
     regions: Vec<String>,
     /// write CRAM here instead of SAM to stdout
     out: Option<String>,
-    write_index: bool,
-    level: u32,
+    /// what to write (SAM, BAM or CRAM), to `out` or standard output
+    format: Format,
+    /// --write-index: the index to write
+    write_index: Option<String>,
+    /// -l (or -u, -1); each format has its own default
+    level: Option<u32>,
     /// CRAM minor version written (3.1 or 3.0)
     minor: u8,
     require: u16,
@@ -520,8 +556,9 @@ struct ViewOpts {
     limit: u64,
 }
 
-/// Converts any input to CRAM, encoding containers on all threads.
-fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
+/// Converts any input to CRAM, encoding containers on all threads (to standard output without
+/// `out`).
+fn write_cram(file: &str, out: Option<&str>, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     let mut r = Input::open(file)?;
     // a CRAM file always gets the record (unless it is off)
     if prov.is_on() {
@@ -543,9 +580,12 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> m
     };
     let wo = mmst::write::Options {
         minor: o.minor,
-        level: o.level,
+        level: o.level.unwrap_or(5),
     };
-    let out_file = BufWriter::with_capacity(4 << 20, create(out)?);
+    let (out_file, out): (Box<dyn Write>, &str) = match out {
+        Some(p) => (Box::new(BufWriter::with_capacity(4 << 20, create(p)?)), p),
+        None => (Box::new(BufWriter::with_capacity(4 << 20, std::io::stdout())), "standard output"),
+    };
     step!("writing {out} (CRAM 3.{})", o.minor);
     let (n, index) = if o.limit < u64::MAX {
         convert_first(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec), o.limit)?
@@ -553,12 +593,10 @@ fn write_cram(file: &str, out: &str, o: &ViewOpts, prov: &mmio::Provenance) -> m
         mmst::write::convert_with(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec))?
     };
     r.finish();
-    let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    step!("wrote {} records to {out} ({})", mmio::log::fmt::count(n), mmio::log::fmt::bytes(size));
-    if o.write_index {
-        let crai = format!("{out}.crai");
-        index.write(&crai).map_err(naming(&crai))?;
-        step!("wrote {out}.crai");
+    wrote(n, out, o.out.is_some());
+    if let Some(crai) = &o.write_index {
+        index.write(crai).map_err(naming(crai))?;
+        step!("wrote {crai}");
     }
     Ok(())
 }
@@ -633,6 +671,224 @@ fn convert_first<S: mmst::Source>(
         }
     }
     Ok((n, w.finish()?))
+}
+
+/// The run log's last step of a conversion: the records written, and the file's size.
+fn wrote(n: u64, out: &str, file: bool) {
+    if file {
+        let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+        step!("wrote {} records to {out} ({})", mmio::log::fmt::count(n), mmio::log::fmt::bytes(size));
+    } else {
+        step!("wrote {} records to {out}", mmio::log::fmt::count(n));
+    }
+}
+
+/// What `view` writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Sam,
+    Bam,
+    Cram,
+}
+
+/// The format named by -O/--output-fmt (`sam`, `bam` or `cram`, in any case, perhaps with
+/// `,level=N`), if given.
+fn named_format(given: &[(&str, Option<&str>)]) -> Result<Option<Format>, String> {
+    let Some(v) = given.iter().rev().find(|(n, _)| matches!(*n, "-O" | "--output-fmt")).and_then(|(_, v)| *v) else {
+        return Ok(None);
+    };
+    let name = v.split(',').next().unwrap_or("");
+    Ok(Some(match name.to_ascii_lowercase().as_str() {
+        "sam" => Format::Sam,
+        "bam" => Format::Bam,
+        "cram" => Format::Cram,
+        _ => return Err(format!("-O {v}: mmst view writes sam, bam or cram")),
+    }))
+}
+
+/// The level in -O/--output-fmt FMT,level=N, if any (the only option mmst takes there).
+fn fmt_level(given: &[(&str, Option<&str>)]) -> Result<Option<u32>, String> {
+    let Some(v) = given.iter().rev().find(|(n, _)| matches!(*n, "-O" | "--output-fmt")).and_then(|(_, v)| *v) else {
+        return Ok(None);
+    };
+    let mut level = None;
+    for o in v.split(',').skip(1) {
+        match o.strip_prefix("level=").map(str::parse::<u32>) {
+            Some(Ok(l)) => level = Some(l),
+            _ => return Err(format!("-O {v}: the only option mmst takes there is level=N")),
+        }
+    }
+    Ok(level)
+}
+
+/// samtools view's choice of output format (sam_view.c and hts.c, 1.20): -O/--output-fmt first;
+/// then -b or -C, the last given; then the extension of the -o file (.bam, .cram, .sam, in any
+/// case); other names are SAM, but with -u or -1 they are BAM, as is standard output.
+fn view_format(given: &[(&str, Option<&str>)], out: Option<&str>) -> Result<Format, String> {
+    if let Some(f) = named_format(given)? {
+        return Ok(f);
+    }
+    match given.iter().rev().find(|(n, _)| matches!(*n, "-b" | "-C")) {
+        Some(("-b", _)) => return Ok(Format::Bam),
+        Some(_) => return Ok(Format::Cram),
+        None => {}
+    }
+    let ext = out.and_then(|o| {
+        let base = o.rsplit('/').next().unwrap_or(o).to_ascii_lowercase();
+        let (stem, ext) = base.rsplit_once('.')?;
+        Some(match ext {
+            "gz" | "bgz" => format!("{}.{ext}", stem.rsplit_once('.')?.1),
+            _ => ext.to_string(),
+        })
+    });
+    match ext.as_deref() {
+        Some("bam") => Ok(Format::Bam),
+        Some("cram") => Ok(Format::Cram),
+        Some("sam") => Ok(Format::Sam),
+        Some("sam.gz" | "sam.bgz") => Err("-o: mmst does not write gzipped SAM; write BAM (-o OUT.bam), or pipe SAM into bgzip".into()),
+        // samtools view writes FASTQ or FASTA for these names
+        Some("fastq" | "fq" | "fastq.gz" | "fq.gz" | "fasta" | "fa" | "fasta.gz" | "fa.gz" | "fastq.bgz" | "fq.bgz" | "fasta.bgz" | "fa.bgz") => {
+            Err("-o: mmst view does not write FASTQ or FASTA; use 'mmst fastq', or name a SAM, BAM or CRAM file".into())
+        }
+        _ if given.iter().any(|(n, _)| matches!(*n, "-u" | "-1")) => Ok(Format::Bam),
+        _ => Ok(Format::Sam),
+    }
+}
+
+/// Converts any input to BAM, as samtools view -b: records decoded, encoded and compressed on
+/// all threads, and written in order (so the file is the same for any number of threads); BAM
+/// input is copied record by record. To standard output without `out`.
+fn write_bam(file: &str, out: Option<&str>, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
+    use mmst::bam::write::{Batch, DEFAULT_LEVEL, Options, Placed, write_records};
+    use mmst::hts_index::Builder;
+    let mut r = Input::open(file)?;
+    // a BAM file gets the record, as a CRAM file does (unless it is off)
+    if prov.is_on() {
+        r.header.text = with_provenance(&r.header.text, prov);
+    }
+    let header = r.header.clone();
+    let fasta = open_ref(o.reference.as_deref())?;
+    let prefix = std::path::Path::new(file)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ctx = mmst::Context {
+        header: Some(&header),
+        reference: fasta.as_ref().map(|f| f as &dyn mmst::Reference),
+        name_prefix: &prefix,
+        require_reference: true,
+        ..Default::default()
+    };
+    let level = o.level.unwrap_or(DEFAULT_LEVEL);
+    let (sink, label): (Box<dyn Write + Send>, &str) = match out {
+        Some(p) => (Box::new(BufWriter::with_capacity(4 << 20, create(p)?)), p),
+        None => (Box::new(BufWriter::with_capacity(4 << 20, std::io::stdout())), "standard output"),
+    };
+    step!("writing {label} (BAM, level {level})");
+    let bo = Options { level, threads: rayon::current_num_threads(), offsets: o.write_index.is_some() };
+    // a BAM header samtools does not change, it writes as it read it: NUL padding and all
+    let text = match &r.inner {
+        mmst::AnyReader::Bam(b) if !prov.is_on() => b.header_bytes(),
+        _ => header.text.as_bytes(),
+    };
+    let mut w = mmst::bam::Writer::with_text(sink, &header, text, &bo).map_err(|e| naming(label)(e))?;
+    // --write-index, as htslib's bam_write_idx1 for each record in file order: the end of the
+    // record before amended to where this one starts (a new block when it began one), then
+    // hts_idx_push; the index starts where the first record does (where the header ends)
+    let max_len = header.refs.iter().map(|(_, len)| *len as i64).max().unwrap_or(0);
+    let begin = |at: u64| match &o.write_index {
+        Some(i) if i.ends_with(".bai") => Builder::bai(header.refs.len(), at),
+        _ => Builder::csi(header.refs.len(), at, 14, max_len),
+    };
+    let mut builder: Option<Builder> = None;
+    let unsorted = |e: mmst::Error| usage_error(format!("--write-index: {e} (the index needs records sorted by position)"));
+    let mut index = |placed: &[Placed]| -> mmst::Result<()> {
+        for p in placed {
+            let b = builder.get_or_insert_with(|| begin(p.start));
+            b.amend_last(p.start);
+            b.push(p.ref_id, p.beg, p.end, p.stop, p.mapped).map_err(unsorted)?;
+        }
+        Ok(())
+    };
+    let n = if o.header_only {
+        0
+    } else if !o.regions.is_empty() {
+        match &mut r.inner {
+            // as samtools, through the .csi or .bai; records copied as stored
+            mmst::AnyReader::Bam(b) => {
+                let filter = Want { mapq: true, ..Default::default() };
+                let (mut res, mut placed) = (Ok(()), Vec::new());
+                let copy = |c: &mmst::bam::Chunk, recs: &mmst::Records| {
+                    let mut batch = Batch::new();
+                    batch.push_chunk(c, recs, |r| o.keep(r))?;
+                    let k = batch.len() as u64;
+                    Ok((batch, k))
+                };
+                let n = bam_regions(file, b, o, &filter, &ctx, copy, |mut batch, k| {
+                    batch.truncate(k as usize);
+                    res = w.write_batch(&batch).and_then(|_| {
+                        placed.clear();
+                        w.drain_placed(&mut placed);
+                        index(&placed)
+                    });
+                    res.is_ok()
+                })?;
+                res?;
+                n
+            }
+            mmst::AnyReader::Cram(cr) => {
+                let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
+                let (mut n, mut batch, mut res, mut placed) = (0u64, Batch::new(), Ok(()), Vec::new());
+                for reg in &o.regions {
+                    let Some(region) = mmst::index::Region::parse(reg, &header) else {
+                        return Err(usage_error(format!("unknown region {reg}")));
+                    };
+                    mmst::index::query(cr, &crai, &region, &Want::all(), &ctx, |recs| {
+                        batch.clear();
+                        for rec in recs.iter().filter(|r| o.keep(r)).take((o.limit - n) as usize) {
+                            if let Err(e) = batch.push(rec, &header) {
+                                res = Err(e);
+                                return false;
+                            }
+                        }
+                        n += batch.len() as u64;
+                        res = w.write_batch(&batch).and_then(|_| {
+                            placed.clear();
+                            w.drain_placed(&mut placed);
+                            index(&placed)
+                        });
+                        res.is_ok() && n < o.limit
+                    })?;
+                    std::mem::replace(&mut res, Ok(()))?;
+                    if n >= o.limit {
+                        break;
+                    }
+                }
+                n
+            }
+            mmst::AnyReader::Sam(_) => {
+                return Err(usage_error("regions need an indexed BAM or CRAM file (FILE.bam.bai or .csi, FILE.cram.crai)".into()));
+            }
+        }
+    } else {
+        let filter = Want { mapq: true, ..Default::default() };
+        write_records(&mut r, &ctx, &mut w, &filter, o.limit, |rec| o.keep(rec), &mut index)?
+    };
+    r.finish();
+    w.finish().map_err(|e| naming(label)(e))?;
+    let mut placed = Vec::new();
+    w.drain_placed(&mut placed);
+    index(&placed)?;
+    wrote(n, label, out.is_some());
+    if let Some(name) = &o.write_index {
+        // htslib's sam_idx_save: amended and finished at the end-of-file block
+        let eof = w.eof_offset().expect("a finished writer knows where its EOF block is");
+        let mut b = builder.take().unwrap_or_else(|| begin(eof));
+        b.amend_last(eof);
+        b.finish(eof).and_then(|idx| idx.write(name)).map_err(naming(name))?;
+        step!("wrote {name}");
+    }
+    Ok(())
 }
 
 impl ViewOpts {
@@ -754,12 +1010,18 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     if o.count {
         return view_count(file, o);
     }
-    if let Some(out) = &o.out {
-        return write_cram(file, out, o, prov);
+    match o.format {
+        Format::Cram => return write_cram(file, o.out.as_deref(), o, prov),
+        Format::Bam => return write_bam(file, o.out.as_deref(), o, prov),
+        Format::Sam => {}
     }
     let mut r = Input::open(file)?;
     let header = r.header.clone();
-    let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    // SAM to standard output, or to the -o file
+    let mut w: BufWriter<Box<dyn Write>> = match &o.out {
+        Some(p) => BufWriter::with_capacity(1 << 20, Box::new(create(p)?)),
+        None => BufWriter::with_capacity(1 << 20, Box::new(std::io::stdout().lock())),
+    };
     if o.header || o.header_only {
         // mmst's @PG goes into pipes too, as samtools' does (--no-PG leaves it out)
         if prov.is_on() {
@@ -787,8 +1049,17 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
     if !o.regions.is_empty() {
         if let mmst::AnyReader::Bam(b) = &mut r.inner {
             let mut res = Ok(());
-            bam_regions(file, b, o, &want, &ctx, |out, _| {
-                res = w.write_all(out);
+            let sam = |_: &mmst::bam::Chunk, recs: &mmst::Records| {
+                let mut out = Vec::new();
+                let mut k = 0u64;
+                for rec in recs.iter().filter(|r| o.keep(r)) {
+                    mmst::sam::format_record(&mut out, rec, &header);
+                    k += 1;
+                }
+                Ok((out, k))
+            };
+            bam_regions(file, b, o, &want, &ctx, sam, |out, k| {
+                res = w.write_all(first_lines(&out, k));
                 res.is_ok()
             })?;
             return match res.and_then(|_| w.flush()) {
@@ -840,19 +1111,7 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
             Ok((out, k))
         },
         |(out, k)| {
-            let keep = if n + k > o.limit {
-                // cut after the (limit - n)-th line: none for -n 0 (which printed a record's
-                // first byte up to 0.2.4, CL-01)
-                let need = o.limit - n;
-                let mut lines = 0;
-                let cut = out.iter().position(|&b| {
-                    lines += (b == b'\n') as u64;
-                    lines == need
-                });
-                if need == 0 { &out[..0] } else { &out[..cut.map_or(out.len(), |i| i + 1)] }
-            } else {
-                &out[..]
-            };
+            let keep = if n + k > o.limit { first_lines(&out, o.limit - n) } else { &out[..] };
             if let Err(e) = w.write_all(keep) {
                 err = Some(e);
                 return false;
@@ -876,15 +1135,18 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
 
 /// `view FILE.bam REGION...` through the file's .csi or .bai index, as samtools view: regions one
 /// after another (a record in two regions comes twice), an invalid region or unknown sequence
-/// skipped with a warning. `emit` gets SAM lines (none with -c) and how many records they hold,
-/// in order, up to -n records; false stops. Returns the number of records.
-fn bam_regions(
+/// skipped with a warning. Each chunk of a region's records, as stored and decoded as `want`
+/// asks, goes to `make` (on any thread), which returns its output for the records -f, -F and -q
+/// keep, and their number; `emit` gets the outputs in order, with how many of their records to
+/// write (fewer at the -n limit); false stops. Returns the number of records.
+fn bam_regions<T: Send>(
     file: &str,
     r: &mut mmst::bam::Reader<std::io::BufReader<std::fs::File>>,
     o: &ViewOpts,
     want: &Want,
     ctx: &mmst::Context,
-    mut emit: impl FnMut(&[u8], u64) -> bool,
+    make: impl Fn(&mmst::bam::Chunk, &mmst::Records) -> mmst::Result<(T, u64)> + Sync,
+    mut emit: impl FnMut(T, u64) -> bool,
 ) -> mmst::Result<u64> {
     use mmst::hts_index::{self, Format, Index};
     let Some(path) = hts_index::locate(file, Format::Bai) else {
@@ -898,35 +1160,16 @@ fn bam_regions(
     let ids: std::collections::HashMap<&str, usize> =
         header.refs.iter().enumerate().map(|(i, (n, _))| (n.as_str(), i)).collect();
     let name2id = |s: &str| ids.get(s).copied();
-    let per = |c: mmst::bam::Chunk| -> mmst::Result<(Vec<u8>, u64)> {
+    let per = |c: mmst::bam::Chunk| -> mmst::Result<(T, u64)> {
         let mut recs = mmst::Records::new();
         mmst::bam::decode_chunk(&c, want, ctx, &mut recs)?;
-        let mut out = Vec::new();
-        let mut k = 0u64;
-        for rec in recs.iter().filter(|r| o.keep(r)) {
-            if !o.count {
-                mmst::sam::format_record(&mut out, rec, &header);
-            }
-            k += 1;
-        }
-        Ok((out, k))
+        make(&c, &recs)
     };
     let n = std::cell::Cell::new(0u64);
-    let mut sink = |(out, k): (Vec<u8>, u64)| -> mmst::Result<bool> {
+    let mut sink = |(out, k): (T, u64)| -> mmst::Result<bool> {
         let k = k.min(o.limit - n.get());
-        let lines = if o.count || k == 0 {
-            &out[..0]
-        } else {
-            // the first k lines
-            let mut seen = 0;
-            let cut = out.iter().position(|&b| {
-                seen += (b == b'\n') as u64;
-                seen == k
-            });
-            &out[..cut.map_or(out.len(), |i| i + 1)]
-        };
         n.set(n.get() + k);
-        Ok(emit(lines, k) && n.get() < o.limit)
+        Ok(emit(out, k) && n.get() < o.limit)
     };
     for reg in &o.regions {
         if n.get() >= o.limit {
@@ -954,6 +1197,20 @@ fn bam_regions(
     Ok(n.get())
 }
 
+/// The first `k` lines of SAM text: none for 0 (with -n 0 a record's first byte was printed up
+/// to 0.2.4, CL-01).
+fn first_lines(out: &[u8], k: u64) -> &[u8] {
+    if k == 0 {
+        return &out[..0];
+    }
+    let mut seen = 0;
+    let cut = out.iter().position(|&b| {
+        seen += (b == b'\n') as u64;
+        seen == k
+    });
+    &out[..cut.map_or(out.len(), |i| i + 1)]
+}
+
 /// `view -c`: the number of records kept, as samtools view -c prints it (to -o OUT if given).
 /// Only the fields the filters need are decoded.
 fn view_count(file: &str, o: &ViewOpts) -> mmst::Result<()> {
@@ -974,7 +1231,10 @@ fn view_count(file: &str, o: &ViewOpts) -> mmst::Result<()> {
         let header = r.header.clone();
         let ctx = mmst::Context { header: Some(&header), require_reference: false, ..Default::default() };
         match &mut r.inner {
-            mmst::AnyReader::Bam(b) => bam_regions(file, b, o, &want, &ctx, |_, _| true)?,
+            mmst::AnyReader::Bam(b) => {
+                let count = |_: &mmst::bam::Chunk, recs: &mmst::Records| Ok(((), recs.iter().filter(|r| o.keep(r)).count() as u64));
+                bam_regions(file, b, o, &want, &ctx, count, |_, _| true)?
+            }
             mmst::AnyReader::Cram(c) => {
                 let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
                 let mut n = 0u64;

@@ -27,6 +27,11 @@ samtools index -o "$out/edge.records.bam.bai" "$out/edge.records.bam"
 samtools view -b --no-PG -o "$out/long.bam" "$g/long.sam"
 samtools index -c -o "$out/long.bam.csi" "$out/long.bam"
 samtools view -b --no-PG -o "$out/unsorted.bam" "$g/unsorted.sam"
+# view --write-index, with stored blocks (-u: the same bytes whatever the libdeflate, so the same
+# index): a .bai named with ##idx##, and the .csi it writes by default; the BAMs are not kept
+samtools view -u --no-PG --write-index -o "$out/edge.u.bam##idx##$out/edge.u.bai" "$out/edge.bam"
+samtools view -u --no-PG --write-index -o "$out/edge.u.bam" "$out/edge.bam"
+rm "$out/edge.u.bam"
 # regions: odd forms, then the random ones with a colon (whole sequences make the output long)
 {
     printf '%s\n' '*' zz c1:200-100 c1:0-100 c2 c4 c1:1,000-2,000 c1:16300-16400 c1:1-1 'c1:-100' '{c3}:1-20000'

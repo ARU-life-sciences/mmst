@@ -142,6 +142,74 @@ fn bam_region_count_and_filters_are_samtools_view() {
     assert_eq!(String::from_utf8_lossy(&r.stdout), std::fs::read_to_string(data("edge.count")).unwrap());
 }
 
+/// `view -o OUT.bam --write-index` as samtools 1.20's: with stored blocks (-u) the BAM is
+/// samtools' bytes, so the index must be too: a .bai named with OUT##idx##INDEX (which names no
+/// file of its own), and OUT.csi by default. At any level, the index is the one `mmst index`
+/// makes of the file written, on 1 thread or 4.
+#[test]
+fn write_index_is_samtools_view_write_index() {
+    use mmst::hts_index::build_bam;
+    let d = tmp_dir("write-index");
+    let input = data("edge.bam");
+    for threads in ["1", "4"] {
+        let (bam, bai) = (d.join("u.bam"), d.join("u.bai"));
+        let named = format!("{}##idx##{}", s(&bam), s(&bai));
+        let r = mmst(&["view", "-u", "--no-PG", "--write-index", "-o", &named, s(&input), "-j", threads]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(std::fs::read(&bai).unwrap(), std::fs::read(data("edge.u.bai")).unwrap(), "-j {threads}: .bai");
+        assert_eq!(build_bam(&bam, 0).unwrap().to_bytes(), std::fs::read(&bai).unwrap());
+        let r = mmst(&["view", "-u", "--no-PG", "--write-index", "-o", s(&bam), s(&input), "-j", threads]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let csi = d.join("u.bam.csi");
+        assert_eq!(inflate(&csi), inflate(&data("edge.u.bam.csi")), "-j {threads}: .csi");
+        assert_eq!(build_bam(&bam, 14).unwrap().to_bytes(), inflate(&csi));
+        for level in [None, Some("-1")] {
+            let out = d.join("z.bam");
+            let mut a = vec!["view", "--no-PG", "--write-index", "-o", s(&out), s(&input), "-j", threads];
+            a.extend(level);
+            let r = mmst(&a);
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            assert_eq!(build_bam(&out, 14).unwrap().to_bytes(), inflate(&d.join("z.bam.csi")), "{level:?} -j {threads}");
+        }
+    }
+    let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["u.bai", "u.bam", "u.bam.csi", "z.bam", "z.bam.csi"]);
+}
+
+/// `view --write-index` on records out of order stops with htslib's message and leaves no index.
+#[test]
+fn write_index_refuses_unsorted_records() {
+    let d = tmp_dir("write-index-unsorted");
+    let out = d.join("out.bam");
+    let r = mmst(&["view", "--write-index", "-o", s(&out), s(&data("unsorted.bam"))]);
+    assert_eq!(r.status.code(), Some(1));
+    let e = String::from_utf8_lossy(&r.stderr);
+    assert!(e.contains("Unsorted positions on sequence #1: 2000 followed by 1000") && e.contains("sorted by position"), "{e}");
+    assert!(!d.join("out.bam.csi").exists());
+}
+
+/// `view -o OUT.bam FILE.bam REGION...`: samtools view's records (from its .bai), written as
+/// BAM; also with a region per call and --write-index.
+#[test]
+fn bam_regions_written_as_bam_are_samtools_view() {
+    let d = tmp_dir("regions-bam");
+    copy_in(&d, &["edge.bam", "edge.bam.bai"]);
+    let (input, out) = (d.join("edge.bam"), d.join("r.bam"));
+    let regs = lines("edge.regions");
+    for threads in ["1", "4"] {
+        let mut a = vec!["view", "--no-PG", "-o", s(&out), s(&input), "-j", threads];
+        a.extend(regs.iter().map(String::as_str));
+        let r = mmst(&a);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let back = mmst(&["view", s(&out)]);
+        assert!(back.stdout == std::fs::read(data("edge.regions.sam")).unwrap(), "-j {threads}: records differ from samtools'");
+    }
+    let r = mmst(&["view", "--no-PG", "--write-index", "-o", s(&out), s(&input), "c1:16000-140000"]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(mmst::hts_index::build_bam(&out, 14).unwrap().to_bytes(), inflate(&d.join("r.bam.csi")));
+}
+
 #[test]
 fn bam_regions_need_an_index() {
     let d = tmp_dir("noindex");

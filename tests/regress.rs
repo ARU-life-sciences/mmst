@@ -507,3 +507,216 @@ fn ix01_regions_over_records_cut_across_blocks() {
         }
     }
 }
+
+/// The tags of the one record of a SAM file, as mmst stores them (BAM's binary layout).
+fn aux_of(name: &str, tags: &str) -> mmst::Result<Vec<u8>> {
+    let p = tmp_file(name, format!("r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\t{tags}\n").as_bytes());
+    Ok(read_all(&p, &mmst::Want::all())?.1.remove(0).aux)
+}
+
+/// BW-01 (found writing BAM from SAM, 2026-12-16): an `f` tag was read straight into single
+/// precision; htslib reads it as a double (strtod) and then rounds that to single precision. The
+/// two differ where the double falls on a halfway point: 1.00000005960464477539063 is above the
+/// halfway point between 1 and the next float, so mmst gave 1.0000001, but its nearest double
+/// is that halfway point, which rounds to even: 1, as samtools 1.20 writes it to BAM (and CRAM).
+#[test]
+fn bw01_float_tags_round_through_double_as_htslib() {
+    let x = "1.00000005960464477539063";
+    assert_eq!(aux_of("bw01.sam", &format!("XF:f:{x}")).unwrap(), b"XFf\x00\x00\x80\x3f");
+    let mut want = b"XBBf\x03\x00\x00\x00".to_vec();
+    for v in [0f32, 0.0, 1.0] {
+        want.extend(v.to_le_bytes());
+    }
+    // an empty value is 0, and 1e-50 is 0 in single precision
+    assert_eq!(aux_of("bw01b.sam", &format!("XB:B:f,,1e-50,{x}")).unwrap(), want);
+}
+
+/// BW-02 (found writing BAM from SAM, 2026-12-16): htslib's SAM reader takes tag types beyond
+/// the spec, which mmst rejected as bad lines: `a`, `c` and `C` are read as `A`, `I` as `i`,
+/// and `d` (double) is kept. And an integer written with a minus sign gets a signed type, `-0`
+/// too (mmst gave `C`). The bytes are those of samtools 1.20's BAM.
+#[test]
+fn bw02_tag_types_htslib_takes() {
+    let cases: [(&str, &[u8]); 7] = [
+        ("XA:a:x", b"XAAx"),
+        ("XC:c:y", b"XCAy"),
+        ("XD:C:z", b"XDAz"),
+        ("XI:I:5", b"XIC\x05"),
+        ("XE:d:3.25", b"XEd\x00\x00\x00\x00\x00\x00\x0a\x40"),
+        ("XN:i:-0", b"XNc\x00"),
+        ("XP:i:+7", b"XPC\x07"),
+    ];
+    for (tag, want) in cases {
+        assert_eq!(aux_of("bw02.sam", tag).unwrap(), want, "{tag}");
+    }
+}
+
+/// BW-03 (found writing BAM from SAM, 2026-12-16): a B array with a value its subtype cannot
+/// hold was an error in mmst; htslib gives the array the smallest subtype that holds every
+/// value (counting 0 in; C only up to 254), and reads an empty value as 0. `-0` in an unsigned
+/// array stays an error, as in htslib, and so is a subtype of two letters (`B:cc,1`, which mmst
+/// read as `B:c,1`). The subtypes are those of samtools 1.20's BAM.
+#[test]
+fn bw03_b_arrays_retyped_as_htslib() {
+    let cases: [(&str, &[u8]); 9] = [
+        ("B0:B:c,200", b"B0BC\x01\x00\x00\x00\xc8"),
+        ("B1:B:c,255", b"B1BS\x01\x00\x00\x00\xff\x00"),
+        ("B2:B:C,-1", b"B2Bc\x01\x00\x00\x00\xff"),
+        ("B3:B:S,-1,70000", b"B3Bi\x02\x00\x00\x00\xff\xff\xff\xff\x70\x11\x01\x00"),
+        ("B4:B:c,1,,2", b"B4Bc\x03\x00\x00\x00\x01\x00\x02"),
+        ("B5:B:c,", b"B5Bc\x01\x00\x00\x00\x00"),
+        ("B6:B:i,3000000000", b"B6BI\x01\x00\x00\x00\x00\x5e\xd0\xb2"),
+        ("B7:B:c", b"B7Bc\x00\x00\x00\x00"),
+        ("B8:B:s,-40000,5", b"B8Bi\x02\x00\x00\x00\xc0\x63\xff\xff\x05\x00\x00\x00"),
+    ];
+    for (tag, want) in cases {
+        assert_eq!(aux_of("bw03.sam", tag).unwrap(), want, "{tag}");
+    }
+    for bad in ["B9:B:C,-0", "B9:B:x,1", "B9:B:cc,1", "B9:B:i,5000000000", "B9:B:c,1,a"] {
+        assert!(aux_of("bw03b.sam", bad).is_err(), "{bad} accepted");
+    }
+}
+
+/// BW-04 (found writing BAM, 2026-12-16): a BAM header whose text is padded with NULs (its
+/// `l_text` longer than the text, as some writers leave it) is written back by samtools 1.20's
+/// `view -b --no-PG` as it was, padding and all; mmst's BAM reader drops the padding, so the
+/// header mmst wrote was shorter. Now `view -o OUT.bam` writes a BAM input's header text as
+/// stored when it does not change the header. Checked against samtools: its BAM of this input
+/// inflates to the input's bytes.
+#[test]
+fn bw04_padded_bam_header_written_back_as_it_was() {
+    use std::io::Read;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut d = Vec::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.join("v30.bam")).unwrap()).read_to_end(&mut d).unwrap();
+    let l_text = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+    let mut padded = b"BAM\x01".to_vec();
+    padded.extend((l_text as u32 + 20).to_le_bytes());
+    padded.extend(&d[8..8 + l_text]);
+    padded.extend([0u8; 20]);
+    padded.extend(&d[8 + l_text..]);
+    let mut bgzf = Vec::new();
+    mmst::bgzf::compress(&padded, 6, &mut bgzf);
+    bgzf.extend_from_slice(mmst::bgzf::EOF);
+    let input = tmp_file("bw04.bam", &bgzf);
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bw04.out.bam");
+    for extra in [&[][..], &["-H"]] {
+        let st = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args([&["view", input.to_str().unwrap(), "--no-PG", "-o", out.to_str().unwrap()][..], extra].concat())
+            .env("MM_LOG", "quiet")
+            .status()
+            .expect("run mmst");
+        assert!(st.success());
+        let mut got = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(&out).unwrap()).read_to_end(&mut got).unwrap();
+        let header_len = if extra.is_empty() { padded.len() } else { got.len() };
+        assert!(got.len() == header_len && got == padded[..header_len], "{extra:?}: not the input's bytes");
+    }
+    // the library reader gives the bytes as stored, and the header without the padding
+    let r = mmst::bam::Reader::new(std::fs::File::open(&input).unwrap()).unwrap();
+    assert_eq!(r.header_bytes(), &padded[8..8 + l_text + 20]);
+    assert_eq!(r.header.text.as_bytes(), &d[8..8 + l_text]);
+}
+
+/// WC-01 (found adding BAM region queries, 2026-12-16): `view FILE REGION -o OUT.cram` (or -C)
+/// ignored the regions and wrote every record to the CRAM. Until regions can be written to CRAM
+/// it is an error, before any output file is made; as BAM or SAM the regions apply.
+#[test]
+fn wc01_regions_are_not_silently_dropped_when_writing_cram() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wc01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/index");
+    for f in ["edge.bam", "edge.bam.bai"] {
+        std::fs::copy(data.join(f), dir.join(f)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(args)
+            .env("MM_NO_PROVENANCE", "1")
+            .env("MM_LOG", "quiet")
+            .output()
+            .unwrap()
+    };
+    let input = dir.join("edge.bam");
+    let input = input.to_str().unwrap();
+    let (cram, named) = (dir.join("out.cram"), dir.join("out.x"));
+    for args in [
+        vec!["view", input, "c1:1-20000", "-o", cram.to_str().unwrap()],
+        vec!["view", input, "c1", "c2", "-C", "-o", named.to_str().unwrap()],
+        vec!["view", input, "c1", "-O", "cram"],
+    ] {
+        let out = run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("does not write regions to CRAM"), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}: wrote to standard output");
+    }
+    assert!(!cram.exists() && !named.exists());
+    // as BAM, only the region's records
+    let bam = dir.join("out.bam");
+    assert!(run(&["view", input, "c1:1-20000", "-o", bam.to_str().unwrap()]).status.success());
+    let n = |args: &[&str]| String::from_utf8(run(args).stdout).unwrap().trim().parse::<u64>().unwrap();
+    let in_region = n(&["view", "-c", input, "c1:1-20000"]);
+    assert!(in_region > 0 && in_region < n(&["view", "-c", input]));
+    assert_eq!(n(&["view", "-c", bam.to_str().unwrap()]), in_region);
+}
+
+/// BW-05 (found writing an indexed BAM of a whole Hi-C CRAM, 2026-12-16): the BAM writer sends
+/// its blocks to the compression threads 32 at a time. A record that filled the 32nd block
+/// exactly (or ran over blocks) sent them before its placement was noted, and the writer thread
+/// dropped the address of the block it began in; placing it then panicked ("index out of
+/// bounds"), so `view --write-index` failed on large BAMs. Here every record is 1,020 bytes in
+/// BAM, 64 to a block, so every block ends at a record's end: the index must be the one
+/// `mmst index` makes of the file, and the library must place every record.
+#[test]
+fn bw05_records_that_fill_the_last_block_of_a_job_are_placed() {
+    use mmst::Source;
+    use std::io::Read;
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bw05");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (seq, qual) = ("ACGT".repeat(162), "I".repeat(648));
+    let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:1000000\n");
+    let n = 5000;
+    for i in 0..n {
+        sam += &format!("r{i:06}\t0\tc1\t{}\t60\t648M\t*\t0\t0\t{seq}\t{qual}\n", 1 + i * 50);
+    }
+    let input = dir.join("in.sam");
+    std::fs::write(&input, &sam).unwrap();
+    for threads in ["1", "4"] {
+        let out = dir.join(format!("out{threads}.bam"));
+        let r = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(["view", input.to_str().unwrap(), "--no-PG", "--write-index", "-o", out.to_str().unwrap(), "-j", threads])
+            .env("MM_LOG", "quiet")
+            .output()
+            .unwrap();
+        assert!(r.status.success(), "-j {threads}: {}", String::from_utf8_lossy(&r.stderr));
+        let mut csi = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.join(format!("out{threads}.bam.csi"))).unwrap()).read_to_end(&mut csi).unwrap();
+        assert_eq!(mmst::hts_index::build_bam(&out, 14).unwrap().to_bytes(), csi, "-j {threads}");
+    }
+    // the library: every record placed, in order, end to end
+    let mut r = mmst::open(input.to_str().unwrap()).unwrap();
+    let header = r.header().clone();
+    let opts = mmst::bam::write::Options { offsets: true, ..Default::default() };
+    let mut w = mmst::bam::Writer::new(Vec::new(), &header, &opts).unwrap();
+    let mut placed = Vec::new();
+    for rec in r.records(&mmst::Want::all()) {
+        w.write_record(&rec.unwrap()).unwrap();
+        w.drain_placed(&mut placed);
+    }
+    w.finish().unwrap();
+    w.drain_placed(&mut placed);
+    assert_eq!(placed.len(), n);
+    let stride = 1020u64 * 64;
+    let first = placed[0].start;
+    for (i, p) in placed.iter().enumerate() {
+        assert_eq!(p.beg, i as i64 * 50, "record {i}");
+        // the 64th record of a block ends where the next block starts
+        let in_block = (i as u64 % 64 + 1) * 1020;
+        assert_eq!(p.stop & 0xffff, if in_block == stride { 0 } else { in_block }, "record {i}");
+        if i > 0 {
+            assert!(p.start == placed[i - 1].stop && p.start > first, "record {i}");
+        }
+    }
+}

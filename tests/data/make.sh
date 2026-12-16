@@ -18,3 +18,7 @@ samtools view -T $d/ref.fa --no-PG $d/v30.cram chrA:2000-2600 > $d/expected.regi
 printf 'chrA\t0\t3000\nchrA\t3000\t6000\nchrB\t0\t4000\n' > $d/windows.bed
 samtools bedcov -j $d/windows.bed $d/v30.cram > $d/expected.bedcov
 rm $d/md.bam
+# BAM writing: samtools' BAM of the CRAM, and of SAM edge cases (edge.py)
+samtools view -b --no-PG -T $d/ref.fa -o $d/expected.bam $d/v30.cram
+python3 $d/edge.py | gzip -9n > $d/edge.sam.gz
+samtools view -b --no-PG -o $d/expected.edge.bam $d/edge.sam.gz
