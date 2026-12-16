@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+Writing BAM.
+
+- `mmst view FILE -o OUT.bam` writes BAM from CRAM, BAM or SAM; `-b` writes
+  BAM to standard output, `-u` uncompressed BAM (for a pipe), `-1` BAM at
+  level 1. `-C` and `-O`/`--output-fmt` (`sam`, `bam` or `cram`, with
+  `level=N` as a zlib level, as in samtools) are taken too, and the format is
+  chosen by samtools view's rules: `-O`, then `-b` or `-C` (the last given),
+  then the extension of the `-o` file (`.bam`, `.cram`, `.sam`, in any case);
+  other names get SAM, or BAM with `-u` or `-1`. `-f`, `-F`, `-q`, `-n`, `-H`
+  and regions apply as for SAM, and BAM headers get the provenance record.
+- Up to 0.2.7, `view -o` wrote CRAM whatever the file's name. Now, as in
+  samtools, a name not ending in `.cram` gets another format: write
+  `-C -o NAME` (or `-O cram`) for CRAM under another name. A FASTQ or FASTA
+  name (`.fq`, `.fastq`, `.fa`, `.fasta`, gzipped or not), which samtools
+  view writes as such, is an error (use `mmst fastq`), as is `.sam.gz`.
+- The records are those samtools 1.20's `view -b --no-PG` writes, byte for
+  byte once inflated: htslib's bins, CIGARs of more than 65,535 operations in
+  a `CG` tag, tags in their order with samtools' types, `RG` from CRAM read
+  groups, and the same blocks (the header in blocks of its own, a record
+  never split across blocks unless it is bigger than one). `-l` is
+  libdeflate's level, 0-12; the default, 7, is what samtools' default level
+  becomes in htslib, and the compressed files have been the same bytes as
+  samtools' too (both use libdeflate). Blocks are compressed on all threads,
+  and the file is the same whatever the number of threads. On whole ToL
+  files with 8 threads it took 0.86 to 0.94 of samtools' time at the default
+  level (Hi-C CRAM 147 s against 167 s, raw HiFi BAM 125 s against 146 s,
+  PacBio CRAM 323 s against 345 s) and about the same CPU time; its memory
+  is that of reading the input, as for SAM (1.2 GB on the HiFi BAM, against
+  samtools' 12 MB).
+- In the library: `mmst::bam::Writer` (`write_record`, `write_batch`,
+  `finish`), `mmst::bam::write::convert`, and `write_records`, which decodes
+  on rayon's pool meanwhile and copies BAM records as they are. With
+  `Options::offsets` the writer reports where each record went (`Placed`:
+  reference, span and virtual offsets), what a BAI or CSI builder needs;
+  `--write-index` for BAM is not there yet. `bam::Reader::header_bytes`
+  gives a BAM header's text as stored.
+- The SAM reader now reads tags as htslib does: `f` values through double
+  precision (they differed where the double falls halfway between two
+  floats; BW-01), the types `a`, `c` and `C` (as `A`), `I` and `d`, which
+  were errors, and `-0` as a signed integer (BW-02), and B arrays with a
+  value their subtype cannot hold retyped as htslib retypes them, empty
+  values as 0 (BW-03; `B:cc,1` is now an error, as in samtools). These change
+  CRAM written from such SAM as well.
+- A BAM input's header text is written back with any NUL padding at its end,
+  as samtools does when it does not change the header (BW-04).
+
 ## 0.2.7 (Newtonia) - 2026-12-16
 
 Reading CRAMs not sorted by position.

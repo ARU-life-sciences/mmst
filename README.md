@@ -19,6 +19,7 @@ mmst needs Rust 1.91 or later. Binaries for Linux (x86_64) and macOS are on the 
 |---|---|
 | `mmst view FILE [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai` |
 | `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5] [--cram-version 3.0]` | CRAM 3.1 (`samtools view -C`; 3.0 on request), from CRAM, BAM or SAM |
+| `mmst view FILE -o OUT.bam [-T REF.fa] [-l 7\|-1\|-u] [-b] [-O bam]` | BAM (`samtools view -b`), from CRAM, BAM or SAM: samtools' records and blocks, compressed on all threads; `-b` or `-u` alone write to standard output |
 | `mmst index FILE.cram [-o OUT.crai]` | `samtools index` |
 | `mmst flagstat FILE.cram` | `samtools flagstat` |
 | `mmst idxstats FILE.cram` | `samtools idxstats` |
@@ -31,7 +32,7 @@ Input files may be CRAM, BAM or SAM (plain or gzip); regions, `contacts` and `bl
 
 `mmst help COMMAND` (or `mmst COMMAND --help`) gives each command's options, output columns and examples; `mmst help performance` explains how to make mmst run fastest (threads in batch jobs, references, compressed output, network file systems).
 
-**Provenance.** As the other mm* tools do (through [mm-io](https://github.com/ARU-life-sciences/mmio)), mmst records how each output was made. SAM and CRAM headers get an `@PG` line for mmst, where samtools puts its own, and an `@CO mm {...}` line with the full record: version, git commit, command line, and each input with a fingerprint. Tables (`flagstat`, `idxstats`, `depth`, `contacts`, `blocks`) start with a `#mm {...}` line when written to a file, never in a pipe. FASTQ and `.crai` get none. `--no-provenance` or `MM_NO_PROVENANCE=1` turns it off (`view` also takes samtools' `--no-PG`); output is then byte-identical to samtools with `--no-PG`.
+**Provenance.** As the other mm* tools do (through [mm-io](https://github.com/ARU-life-sciences/mmio)), mmst records how each output was made. SAM, BAM and CRAM headers get an `@PG` line for mmst, where samtools puts its own, and an `@CO mm {...}` line with the full record: version, git commit, command line, and each input with a fingerprint. Tables (`flagstat`, `idxstats`, `depth`, `contacts`, `blocks`) start with a `#mm {...}` line when written to a file, never in a pipe. FASTQ and `.crai` get none. `--no-provenance` or `MM_NO_PROVENANCE=1` turns it off (`view` also takes samtools' `--no-PG`); output is then byte-identical to samtools with `--no-PG`.
 
 **Run log.** Also as the other mm* tools, mmst says on standard error what it is doing: a start line (command, threads, inputs and their sizes), steps (`wrote 521 records to aln.cram (36.5 kB)`), progress through the input for runs longer than 2 seconds (redrawn on a terminal, a line every 30 s in a file such as an LSF log), and a summary with wall time, CPU time, cores used and peak memory, the figure to size a job's memory from. A failed run prints the summary, then the error. Every command takes `-v` or `-vv` (more detail), `--quiet` (warnings and errors only; `-q` stays samtools' MAPQ filter) and `--log FILE` (everything, with times, after the provenance record); `MM_LOG=quiet` sets the level for a whole pipeline. Standard output is the same whatever the log does.
 
@@ -80,17 +81,17 @@ The library also provides:
 
 | | |
 |---|---|
-| Formats | reading CRAM 3.0 and 3.1 (every samtools profile: fast, normal, small, archive), BAM, SAM; writing CRAM 3.1 (rANS Nx16, name tokeniser, gzip) and 3.0 |
+| Formats | reading CRAM 3.0 and 3.1 (every samtools profile: fast, normal, small, archive), BAM, SAM; writing CRAM 3.1 (rANS Nx16, name tokeniser, gzip) and 3.0, and BAM |
 | Block codecs | raw, gzip, bzip2, rANS 4x8, rANS Nx16, arith, fqzcomp, tok3 (not lzma) |
 | Encodings | all CRAM 3.0 encodings |
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip, and libbz2-rs-sys. Writing BGZF (`fastq`'s `.gz` outputs, `.crai`) uses libdeflate, built from C, through the mm* tools' shared writer in mm-io; CRAM's gzip blocks are compressed with zlib-rs. BAM output and BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
+Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip, and libbz2-rs-sys. Writing BGZF (`fastq`'s `.gz` outputs, BAM, `.crai`) uses libdeflate, built from C, through the mm* tools' shared writer in mm-io; CRAM's gzip blocks are compressed with zlib-rs. BAM indexes (`.bai`/`.csi`) are not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
 
 ## Validation
 
-**Byte-identical to samtools 1.20** (`view`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries; without mmst's provenance record and samtools' `@PG`):
+**Byte-identical to samtools 1.20** (`view`, `view -b`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries; without mmst's provenance record and samtools' `@PG`):
 - **Test suite:** synthetic reads (`tests/data/make.py`) covering every CIGAR operation, reference Ns, attached and detached mates, unmapped, secondary and supplementary records, and every tag type. They are written as CRAM 3.0 and as CRAM 3.1 in the normal, small and archive profiles.
 - **ToL Hi-C CRAMs:** 1.59M records from four pipeline generations, and a crumble-processed file.
 - **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.
@@ -98,6 +99,7 @@ Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip block
 - **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
 - **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM; flagstat also on a whole 9 GB HiFi BAM and 10 GB of a samtools-sorted Hi-C BAM, whose SAM output is unchanged from 0.2.1.
 - **CRAMs not sorted by position:** mmat's CRAMs in query order for three genome pairs (271k to 1.2M alignments against references of 0.3 to 2.2 Gb): `view` gives samtools' output with the reference plain, BGZF or gzip, on 1 or 6 threads, and mmst's CRAMs of them read back unchanged.
+- **BAM written by mmst** (`view -o OUT.bam`, `-b`, `-u`, `-1`): inflated, the same bytes as `samtools view -b --no-PG`, on 18 inputs with 0 differing: the test data (as CRAM 3.0 and 3.1 in each profile, BAM, and SAM edge cases from `tests/data/edge.py`: every tag type and B subtype, the tags htslib takes beyond the spec, CIGARs of more than 65,535 operations, a read of 300,000 bases, a header padded with NULs), a whole ToL Hi-C CRAM (9.2 GB of BAM), a whole PacBio CRAM (28.8 GB), a whole raw HiFi BAM (8.9 GB), mmat's three CRAMs in query order, and SAM and gzipped SAM made from one of them; also regions, `-n`, `-f`/`-F`/`-q` and `-H`. At the default level the compressed files of the real data were the same bytes too (a small header block of the test data has differed, compressed by another libdeflate version), and files are the same for any number of threads. samtools `quickcheck` passes, and samtools and mmst read the files back as the input.
 - **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
 - **hts-specs test files** (github.com/samtools/hts-specs, made to break decoders): 651 of 801 `view`, `flagstat` and `fastq` runs give samtools' output; the rest are lzma (unsupported), input samtools only warns about (mmst stops) or that mmst need not decode, and two deliberate differences, listed in `dev/hts-specs/README.md`. All 197 codec test streams decode exactly. mmst's CRAMs of these files pass jkbonfield's samval, or draw the same codes as samtools' own CRAMs of them.
 
@@ -122,6 +124,22 @@ Writing CRAM 3.1 (`view -o`, samtools `view -C --output-fmt-option version=3.1`)
 |---|---|---|
 | Hi-C CRAM (433M reads) | 296 s, 0.55 GB memory, 9.39 GB file | 333 s, 1.66 GB, 9.10 GB |
 | PacBio CRAM (8.8M reads) | 139 s, 3.69 GB file | 166 s, 3.60 GB |
+
+Writing BAM (`view -b`, samtools `view -b`), whole ToL files, 8 threads, into a pipe; samtools 1.20 built natively with libdeflate 1.19; the median of three alternating runs on one node (`-u` one run). The two write the same bytes:
+
+| | mmst | samtools |
+|---|---|---|
+| Hi-C CRAM (4.4 GB) to 9.19 GB of BAM | 147 s, 1159 s CPU, 0.32 GB memory | 167 s, 1157 s CPU, 0.50 GB |
+| `-1` (10.03 GB) | 71 s | 75 s |
+| `-u` (43.3 GB) | 44 s | 55 s |
+| raw HiFi BAM (9.0 GB) to 8.90 GB | 125 s, 995 s CPU, 1.19 GB | 146 s, 1005 s CPU, 12 MB |
+| `-1` (10.03 GB) | 46 s | 50 s |
+| `-u` (40.8 GB) | 39 s | 28 s |
+| PacBio CRAM (3.9 GB) to 28.8 GB | 323 s, 2526 s CPU, 5.46 GB | 345 s, 2341 s CPU, 1.85 GB |
+| `-1` (30.19 GB) | 204 s | 227 s |
+| `-u` (144.7 GB) | 159 s | 154 s |
+
+The memory is from a second run, with fewer batches in flight than the first (as released); on busier nodes it took 0.67 to 0.80 of samtools' time at the default level. mmst's memory is that of reading the input: `view` to SAM takes as much on the PacBio CRAM (5.4 GB, against a 1.9 Gb reference), and more on the HiFi BAM (2.7 GB). `-1` writes files 5 to 13% bigger in 37 to 63% of the time. On BAM input mmst's `-u` is slower than samtools' (one run each).
 
 CRAMs in query order, written by mmat (multi-reference slices throughout), `view` to SAM, 6 threads:
 

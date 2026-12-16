@@ -16,7 +16,7 @@ it does not need.
 Usage: mmst COMMAND FILE [options]
 
 Commands:
-  view       records as SAM, or converted to CRAM with -o    (samtools view)
+  view       records as SAM, or converted to CRAM or BAM with -o (samtools view)
   flagstat   counts by flag                                  (samtools flagstat)
   idxstats   mapped and unmapped reads per reference         (samtools idxstats)
   depth      aligned bases and mean depth in windows, as BED
@@ -52,11 +52,12 @@ More:
   mmst --version"
 );
 
-const VIEW: &str = "mmst view: records as SAM, or converted to CRAM
+const VIEW: &str = "mmst view: records as SAM, or converted to CRAM or BAM
 
 Usage:
   mmst view FILE [REGION...] [options]          SAM on standard output
   mmst view FILE -o OUT.cram [options]          a CRAM file
+  mmst view FILE -o OUT.bam [options]           a BAM file
 
 FILE is CRAM, BAM or SAM (plain or gzip). SAM lines are those samtools view
 prints; without -h or -H, only records.
@@ -101,6 +102,28 @@ Writing CRAM:
   each kind of data are chosen on the first container and reused, so the
   file is the same whatever the number of threads.
 
+Writing BAM:
+  -o OUT.bam      write BAM (-f, -F, -q, -n, -H and regions still apply)
+  -b              BAM; without -o, to standard output
+  -u              uncompressed BAM, for a pipe into another tool
+  -1              BAM at level 1: about twice as fast, 5-13% bigger
+  -l LEVEL        libdeflate's level, 0-12 (default 7, which is what
+                  samtools' default becomes in htslib, so the file is the
+                  same size as samtools')
+  -C              CRAM, as -o OUT.cram
+  -O FMT[,level=N], --output-fmt FMT[,level=N]
+                  sam, bam or cram; for BAM, N is a zlib level (0-9), as in
+                  samtools
+  The format is chosen as samtools view chooses it: -O, then -b or -C (the
+  last given), then the extension of the -o file (.bam, .cram or .sam, in
+  any case); other names get SAM, or BAM with -u or -1 (FASTQ and FASTA
+  names, which samtools writes as such, are errors). The records are
+  those samtools view -b writes, byte for byte, in blocks laid out as
+  samtools lays them out, with the provenance record in the header as for
+  SAM and CRAM. Blocks are compressed on all threads (-j), and the file is
+  the same whatever the number of threads. --write-index does not make a
+  .bai or .csi yet: run 'samtools index' on the BAM.
+
 Examples:
   mmst view aln.cram -T ref.fa | head -5        the first records
   mmst view aln.cram -H                         the header
@@ -112,6 +135,9 @@ Examples:
                                                 BAM to indexed CRAM 3.1
   mmst view hifi.bam -o hifi.cram               unaligned reads: no reference
   mmst view new.cram -T ref.fa -o old.cram --cram-version 3.0
+  mmst view aln.cram -T ref.fa -o aln.bam       CRAM to BAM, as samtools view -b
+  mmst view aln.cram chr1 -T ref.fa -u | samtools sort -o chr1.bam
+                                                uncompressed BAM into a pipe
 
 Speed: printing SAM is usually limited by what reads it; use a region or -n
 to look at part of a file. See 'mmst help performance'.";
@@ -375,6 +401,12 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("--write-index", false),
             ("--cram-version", true),
             ("-l", true),
+            ("-b", false),
+            ("-C", false),
+            ("-u", false),
+            ("-1", false),
+            ("-O", true),
+            ("--output-fmt", true),
             ("-j", true),
             ("--no-PG", false),
             ("--no-provenance", false),

@@ -2,9 +2,9 @@
 //! A minimal SAM/BAM/CRAM toolkit that decodes only the fields you need.
 //!
 //! mmst reads CRAM (3.0 and 3.1, every profile samtools writes), BAM and
-//! SAM (plain or gzip), and writes CRAM (3.1 or 3.0). Decoded in full,
-//! records are identical to samtools': names, CIGAR, bases, qualities,
-//! tags, MD/NM and template lengths.
+//! SAM (plain or gzip), and writes CRAM (3.1 or 3.0) and BAM. Decoded in
+//! full, records are identical to samtools': names, CIGAR, bases,
+//! qualities, tags, MD/NM and template lengths.
 //!
 //! CRAM stores each field (flags, positions, mapping quality, names,
 //! bases, qualities, tags) as its own data series, usually in its own
@@ -103,6 +103,14 @@
 //! # Ok::<(), mmst::Error>(())
 //! ```
 //!
+//! **To BAM**, as `samtools view -b` writes it (see [`bam::write`]):
+//!
+//! ```no_run
+//! let fasta = mmst::Fasta::open("ref.fa.gz")?;
+//! let n = mmst::bam::write::convert("aln.cram", "aln.bam", Some(&fasta), &Default::default())?;
+//! # Ok::<(), mmst::Error>(())
+//! ```
+//!
 //! **FASTQ**, as samtools fastq (reverse-strand reads reverse-complemented):
 //!
 //! ```no_run
@@ -140,12 +148,15 @@
 //!   containers instead of allocating.
 //! - Writing CRAM: [`write::Encoder`] learns each block's codecs from the
 //!   first container; [`write::convert`] does it all on every thread.
+//! - Writing BAM: [`bam::Writer`] compresses its blocks on threads of its
+//!   own; [`bam::write::write_records`] decodes on rayon's pool meanwhile,
+//!   and copies BAM records as they are, decoding only what filters need.
 //!
 //! # Supported
 //!
 //! - **Formats:** reading CRAM 3.0 and 3.1, every profile samtools writes
 //!   (fast, normal, small, archive), BAM and SAM; writing CRAM 3.1 and 3.0
-//!   ([`write`](mod@write)).
+//!   ([`write`](mod@write)) and BAM ([`bam::write`]).
 //! - **Block codecs:** raw, gzip (zlib-rs), bzip2 (libbz2-rs-sys), rANS 4x8
 //!   ([`rans`]), rANS Nx16 ([`rans_nx16`]), the adaptive arithmetic coder
 //!   ([`arith`]), the quality codec ([`fqzcomp`]) and the name tokeniser

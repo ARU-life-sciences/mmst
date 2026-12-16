@@ -454,3 +454,113 @@ fn uc01_slices_over_many_sequences_load_each_once() {
         assert_eq!(sam_text(&h2, &back), body, "{}", path.display());
     }
 }
+
+/// The tags of the one record of a SAM file, as mmst stores them (BAM's binary layout).
+fn aux_of(name: &str, tags: &str) -> mmst::Result<Vec<u8>> {
+    let p = tmp_file(name, format!("r\t4\t*\t0\t0\t*\t*\t0\t0\tAC\tII\t{tags}\n").as_bytes());
+    Ok(read_all(&p, &mmst::Want::all())?.1.remove(0).aux)
+}
+
+/// BW-01 (found writing BAM from SAM, 2026-12-16): an `f` tag was read straight into single
+/// precision; htslib reads it as a double (strtod) and then rounds that to single precision. The
+/// two differ where the double falls on a halfway point: 1.00000005960464477539063 is above the
+/// halfway point between 1 and the next float, so mmst gave 1.0000001, but its nearest double
+/// is that halfway point, which rounds to even: 1, as samtools 1.20 writes it to BAM (and CRAM).
+#[test]
+fn bw01_float_tags_round_through_double_as_htslib() {
+    let x = "1.00000005960464477539063";
+    assert_eq!(aux_of("bw01.sam", &format!("XF:f:{x}")).unwrap(), b"XFf\x00\x00\x80\x3f");
+    let mut want = b"XBBf\x03\x00\x00\x00".to_vec();
+    for v in [0f32, 0.0, 1.0] {
+        want.extend(v.to_le_bytes());
+    }
+    // an empty value is 0, and 1e-50 is 0 in single precision
+    assert_eq!(aux_of("bw01b.sam", &format!("XB:B:f,,1e-50,{x}")).unwrap(), want);
+}
+
+/// BW-02 (found writing BAM from SAM, 2026-12-16): htslib's SAM reader takes tag types beyond
+/// the spec, which mmst rejected as bad lines: `a`, `c` and `C` are read as `A`, `I` as `i`,
+/// and `d` (double) is kept. And an integer written with a minus sign gets a signed type, `-0`
+/// too (mmst gave `C`). The bytes are those of samtools 1.20's BAM.
+#[test]
+fn bw02_tag_types_htslib_takes() {
+    let cases: [(&str, &[u8]); 7] = [
+        ("XA:a:x", b"XAAx"),
+        ("XC:c:y", b"XCAy"),
+        ("XD:C:z", b"XDAz"),
+        ("XI:I:5", b"XIC\x05"),
+        ("XE:d:3.25", b"XEd\x00\x00\x00\x00\x00\x00\x0a\x40"),
+        ("XN:i:-0", b"XNc\x00"),
+        ("XP:i:+7", b"XPC\x07"),
+    ];
+    for (tag, want) in cases {
+        assert_eq!(aux_of("bw02.sam", tag).unwrap(), want, "{tag}");
+    }
+}
+
+/// BW-03 (found writing BAM from SAM, 2026-12-16): a B array with a value its subtype cannot
+/// hold was an error in mmst; htslib gives the array the smallest subtype that holds every
+/// value (counting 0 in; C only up to 254), and reads an empty value as 0. `-0` in an unsigned
+/// array stays an error, as in htslib, and so is a subtype of two letters (`B:cc,1`, which mmst
+/// read as `B:c,1`). The subtypes are those of samtools 1.20's BAM.
+#[test]
+fn bw03_b_arrays_retyped_as_htslib() {
+    let cases: [(&str, &[u8]); 9] = [
+        ("B0:B:c,200", b"B0BC\x01\x00\x00\x00\xc8"),
+        ("B1:B:c,255", b"B1BS\x01\x00\x00\x00\xff\x00"),
+        ("B2:B:C,-1", b"B2Bc\x01\x00\x00\x00\xff"),
+        ("B3:B:S,-1,70000", b"B3Bi\x02\x00\x00\x00\xff\xff\xff\xff\x70\x11\x01\x00"),
+        ("B4:B:c,1,,2", b"B4Bc\x03\x00\x00\x00\x01\x00\x02"),
+        ("B5:B:c,", b"B5Bc\x01\x00\x00\x00\x00"),
+        ("B6:B:i,3000000000", b"B6BI\x01\x00\x00\x00\x00\x5e\xd0\xb2"),
+        ("B7:B:c", b"B7Bc\x00\x00\x00\x00"),
+        ("B8:B:s,-40000,5", b"B8Bi\x02\x00\x00\x00\xc0\x63\xff\xff\x05\x00\x00\x00"),
+    ];
+    for (tag, want) in cases {
+        assert_eq!(aux_of("bw03.sam", tag).unwrap(), want, "{tag}");
+    }
+    for bad in ["B9:B:C,-0", "B9:B:x,1", "B9:B:cc,1", "B9:B:i,5000000000", "B9:B:c,1,a"] {
+        assert!(aux_of("bw03b.sam", bad).is_err(), "{bad} accepted");
+    }
+}
+
+/// BW-04 (found writing BAM, 2026-12-16): a BAM header whose text is padded with NULs (its
+/// `l_text` longer than the text, as some writers leave it) is written back by samtools 1.20's
+/// `view -b --no-PG` as it was, padding and all; mmst's BAM reader drops the padding, so the
+/// header mmst wrote was shorter. Now `view -o OUT.bam` writes a BAM input's header text as
+/// stored when it does not change the header. Checked against samtools: its BAM of this input
+/// inflates to the input's bytes.
+#[test]
+fn bw04_padded_bam_header_written_back_as_it_was() {
+    use std::io::Read;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut d = Vec::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.join("v30.bam")).unwrap()).read_to_end(&mut d).unwrap();
+    let l_text = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+    let mut padded = b"BAM\x01".to_vec();
+    padded.extend((l_text as u32 + 20).to_le_bytes());
+    padded.extend(&d[8..8 + l_text]);
+    padded.extend([0u8; 20]);
+    padded.extend(&d[8 + l_text..]);
+    let mut bgzf = Vec::new();
+    mmst::bgzf::compress(&padded, 6, &mut bgzf);
+    bgzf.extend_from_slice(mmst::bgzf::EOF);
+    let input = tmp_file("bw04.bam", &bgzf);
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bw04.out.bam");
+    for extra in [&[][..], &["-H"]] {
+        let st = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args([&["view", input.to_str().unwrap(), "--no-PG", "-o", out.to_str().unwrap()][..], extra].concat())
+            .env("MM_LOG", "quiet")
+            .status()
+            .expect("run mmst");
+        assert!(st.success());
+        let mut got = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(&out).unwrap()).read_to_end(&mut got).unwrap();
+        let header_len = if extra.is_empty() { padded.len() } else { got.len() };
+        assert!(got.len() == header_len && got == padded[..header_len], "{extra:?}: not the input's bytes");
+    }
+    // the library reader gives the bytes as stored, and the header without the padding
+    let r = mmst::bam::Reader::new(std::fs::File::open(&input).unwrap()).unwrap();
+    assert_eq!(r.header_bytes(), &padded[8..8 + l_text + 20]);
+    assert_eq!(r.header.text.as_bytes(), &d[8..8 + l_text]);
+}
