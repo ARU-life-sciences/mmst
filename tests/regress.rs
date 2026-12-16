@@ -359,3 +359,98 @@ fn cl01_view_n_limits_the_records_written_to_cram() {
         }
     }
 }
+
+/// A reference that counts the whole sequences asked of it, over a `Fasta`.
+struct Counting {
+    fasta: mmst::Fasta,
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl mmst::reference::Reference for Counting {
+    fn fetch(&self, name: &str, start: u64, end: u64, out: &mut Vec<u8>) -> mmst::Result<()> {
+        self.fasta.fetch(name, start, end, out)
+    }
+    fn sequence(&self, name: &str, len: u64) -> mmst::Result<std::sync::Arc<Vec<u8>>> {
+        *self.calls.lock().unwrap().entry(name.to_string()).or_default() += 1;
+        self.fasta.sequence(name, len)
+    }
+}
+
+/// UC-01 (mmat's note, 2026-12-09): a CRAM not sorted by position (mmat's, in query order) read
+/// 300-1,500x slower than with samtools (pieris pair: 953 s against 2.3 s). Its slices hold reads
+/// on many sequences, and each change of sequence from one read to the next asked the reference
+/// for the whole sequence again; `Fasta` kept only the last 4, so with more than 4 nearly every
+/// read loaded a whole chromosome. Now `Fasta` keeps every whole sequence it loads (plain,
+/// BGZF, and plain gzip read into memory, which hands out its own copy), and reading and
+/// writing ask for each sequence once per slice. Here 144 reads cycle through 12 sequences in
+/// one slice, and the records read back are the ones written.
+#[test]
+fn uc01_slices_over_many_sequences_load_each_once() {
+    use mmst::Source;
+    use mmst::reference::Reference;
+    use std::io::Write;
+    let mut x = 12345u64;
+    let mut base = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b"ACGTacgt"[(x % 8) as usize]
+    };
+    let seqs: Vec<(String, Vec<u8>)> = (0..12).map(|i| (format!("s{i}"), (0..1000 + 37 * i).map(|_| base()).collect())).collect();
+    let named: Vec<(&str, &[u8])> = seqs.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect();
+    let (fa, fai) = fasta_and_fai(&named);
+    // the same reference plain, BGZF (with a .fai, no .gzi) and plain gzip (no index: in memory)
+    let plain = tmp_file("uc01.fa", &fa);
+    tmp_file("uc01.fa.fai", fai.as_bytes());
+    let mut bgzf = Vec::new();
+    mmst::bgzf::compress(&fa, 6, &mut bgzf);
+    bgzf.extend_from_slice(mmst::bgzf::EOF);
+    let bgzf = tmp_file("uc01.bgz.fa.gz", &bgzf);
+    tmp_file("uc01.bgz.fa.gz.fai", fai.as_bytes());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&fa).unwrap();
+    let gzip = tmp_file("uc01.gz.fa.gz", &gz.finish().unwrap());
+    for path in [&plain, &bgzf, &gzip] {
+        let f = mmst::Fasta::open(path).expect("reference");
+        let first: Vec<_> = seqs.iter().map(|(n, s)| f.sequence(n, s.len() as u64).expect("sequence")).collect();
+        for ((n, s), a) in seqs.iter().zip(&first) {
+            assert_eq!(**a, s.to_ascii_uppercase(), "{n} from {}", path.display());
+            let b = f.sequence(n, s.len() as u64).unwrap();
+            assert!(std::sync::Arc::ptr_eq(a, &b), "{n} from {} loaded twice", path.display());
+        }
+    }
+    // reads cycling through the sequences, each with a mismatch
+    let mut sam = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    for (n, s) in &seqs {
+        sam.push_str(&format!("@SQ\tSN:{n}\tLN:{}\n", s.len()));
+    }
+    let mut body = String::new();
+    for i in 0..144usize {
+        let (n, s) = &seqs[i % 12];
+        let pos = 3 + (i / 12) * 50;
+        let mut read = s[pos - 1..pos - 1 + 40].to_ascii_uppercase();
+        read[10] = if read[10] == b'A' { b'C' } else { b'A' };
+        body.push_str(&format!("r{i}\t0\t{n}\t{pos}\t60\t40M\t*\t0\t0\t{}\t{}\n", String::from_utf8_lossy(&read), "I".repeat(40)));
+    }
+    sam.push_str(&body);
+    let sam = tmp_file("uc01.sam", sam.as_bytes());
+    let (h, recs) = read_all(&sam, &mmst::Want::all()).expect("read SAM");
+    for path in [&plain, &gzip] {
+        let counting = Counting { fasta: mmst::Fasta::open(path).unwrap(), calls: Default::default() };
+        let o = mmst::write::Options::default();
+        let cram = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("uc01.cram");
+        let mut w = mmst::write::Writer::with_options(std::fs::File::create(&cram).unwrap(), &h, &o).unwrap();
+        w.write(mmst::write::encode(&recs, &h, Some(&counting), &o).expect("encode")).expect("write");
+        w.finish().expect("finish");
+        let most = |c: &Counting| c.calls.lock().unwrap().values().copied().max().unwrap_or(0);
+        assert_eq!(counting.calls.lock().unwrap().len(), 12);
+        assert_eq!(most(&counting), 1, "writing asked for a sequence more than once: {:?}", counting.calls.lock().unwrap());
+        counting.calls.lock().unwrap().clear();
+        let mut r = mmst::open(&cram).expect("open");
+        let h2 = r.header().clone();
+        let ctx = mmst::Context { header: Some(&h2), reference: Some(&counting), ..Default::default() };
+        let back = r.records_with(&mmst::Want::all(), ctx).collect::<mmst::Result<Vec<_>>>().expect("read back");
+        assert_eq!(most(&counting), 1, "reading asked for a sequence more than once: {:?}", counting.calls.lock().unwrap());
+        assert_eq!(sam_text(&h2, &back), body, "{}", path.display());
+    }
+}

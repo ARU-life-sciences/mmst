@@ -1179,6 +1179,7 @@ impl Plan {
 }
 
 /// Reference bases available to a slice: 1-based positions `start..=end`.
+#[derive(Clone)]
 struct RefWin {
     bases: std::sync::Arc<Vec<u8>>,
     start: i64,
@@ -1339,6 +1340,9 @@ pub fn decode_slice_into(ch: &CompressionHeader, slice: &Slice, want: &Want, ctx
         }
     }
     let mut refw_id = sh.ref_id;
+    // a slice over several sequences: each whole sequence asked for once
+    // (UC-01: reads alternating between sequences asked for one each time)
+    let mut wholes: HashMap<i32, Option<RefWin>> = HashMap::new();
     for rec in 0..n {
         let r = out.push();
         let mut x = Xref { mate_line: -1, tlen_set: false, explicit_tlen: None, mate_flags: 0, has_name: false };
@@ -1347,7 +1351,14 @@ pub fn decode_slice_into(ch: &CompressionHeader, slice: &Slice, want: &Want, ctx
         r.cram_flags = cf;
         r.ref_id = if sh.ref_id == -2 { st.int_src(&src[ds::RI])? } else { sh.ref_id };
         if need_ref && sh.ref_id == -2 && r.ref_id >= 0 && r.ref_id != refw_id {
-            refw = load(r.ref_id, 1, ref_len(r.ref_id), true)?;
+            refw = match wholes.get(&r.ref_id) {
+                Some(w) => w.clone(),
+                None => {
+                    let w = load(r.ref_id, 1, ref_len(r.ref_id), true)?;
+                    wholes.insert(r.ref_id, w.clone());
+                    w
+                }
+            };
             refw_id = r.ref_id;
         }
         let rl = if p.d[ds::RL] {

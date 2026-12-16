@@ -97,6 +97,7 @@ Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip block
 - **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
 - **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
 - **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM; flagstat also on a whole 9 GB HiFi BAM and 10 GB of a samtools-sorted Hi-C BAM, whose SAM output is unchanged from 0.2.1.
+- **CRAMs not sorted by position:** mmat's CRAMs in query order for three genome pairs (271k to 1.2M alignments against references of 0.3 to 2.2 Gb): `view` gives samtools' output with the reference plain, BGZF or gzip, on 1 or 6 threads, and mmst's CRAMs of them read back unchanged.
 - **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
 - **hts-specs test files** (github.com/samtools/hts-specs, made to break decoders): 651 of 801 `view`, `flagstat` and `fastq` runs give samtools' output; the rest are lzma (unsupported), input samtools only warns about (mmst stops) or that mmst need not decode, and two deliberate differences, listed in `dev/hts-specs/README.md`. All 197 codec test streams decode exactly. mmst's CRAMs of these files pass jkbonfield's samval, or draw the same codes as samtools' own CRAMs of them.
 
@@ -121,6 +122,16 @@ Writing CRAM 3.1 (`view -o`, samtools `view -C --output-fmt-option version=3.1`)
 |---|---|---|
 | Hi-C CRAM (433M reads) | 296 s, 0.55 GB memory, 9.39 GB file | 333 s, 1.66 GB, 9.10 GB |
 | PacBio CRAM (8.8M reads) | 139 s, 3.69 GB file | 166 s, 3.60 GB |
+
+CRAMs in query order, written by mmat (multi-reference slices throughout), `view` to SAM, 6 threads:
+
+| | mmst | samtools |
+|---|---|---|
+| Pieris pair (271k alignments, 0.3 Gb reference) | 1.1 s, 0.73 GB memory | 1.7 s, 0.67 GB |
+| Pieris napi pair (578k alignments) | 2.1 s, 1.32 GB | 2.9 s, 1.12 GB |
+| bat pair (1.2M alignments, 2.2 Gb reference) | 8.8 s, 3.38 GB | 8.1 s, 3.16 GB |
+
+0.2.6 took 807 s on the first: it reloaded whole chromosomes for nearly every read.
 
 BAM `flagstat`, 8 threads, files cached (the median of two runs):
 

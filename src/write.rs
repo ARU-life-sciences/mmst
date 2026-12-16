@@ -534,6 +534,8 @@ fn encode_with(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refer
     // reference bases
     let mut window: Option<Window> = None;
     let mut win_ref = i32::MIN;
+    // a slice over several sequences: each whole sequence asked for once (UC-01)
+    let mut wholes: HashMap<i32, std::sync::Arc<Vec<u8>>> = HashMap::new();
     let any_mapped_seq = recs.iter().any(|r| r.flag & 4 == 0 && r.ref_id >= 0 && !r.seq.is_empty());
     if any_mapped_seq && reference.is_none() {
         return Err(Error::Reference("mapped reads need a reference to write CRAM".into()));
@@ -563,7 +565,14 @@ fn encode_with(recs: &[Record], header: &SamHeader, reference: Option<&dyn Refer
         let mapped = r.flag & 4 == 0;
         if multi && mapped && r.ref_id != win_ref && !r.seq.is_empty() {
             let (name, len) = header.refs.get(r.ref_id as usize).ok_or_else(|| Error::Reference(format!("reference ID {} not in the header", r.ref_id)))?;
-            let bases = reference.ok_or_else(|| Error::Reference("mapped reads need a reference".into()))?.sequence(name, *len)?;
+            let bases = match wholes.get(&r.ref_id) {
+                Some(b) => std::sync::Arc::clone(b),
+                None => {
+                    let b = reference.ok_or_else(|| Error::Reference("mapped reads need a reference".into()))?.sequence(name, *len)?;
+                    wholes.insert(r.ref_id, std::sync::Arc::clone(&b));
+                    b
+                }
+            };
             window = Some(Window { bases, start: 1 });
             win_ref = r.ref_id;
         }

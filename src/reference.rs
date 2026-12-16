@@ -6,6 +6,13 @@
 //! there is none). Without an index, or for plain gzip, the whole file is
 //! read into memory once. Any other source (an in-memory assembly, a
 //! remote store) can implement [`Reference`].
+//!
+//! A CRAM slice whose reads lie on several sequences (all of a file not
+//! sorted by position, such as one in read-name or query order, and the
+//! small sequences at the end of a sorted one) needs the whole of each
+//! sequence. [`Fasta`] keeps every whole sequence it has loaded, so
+//! reading such a file holds up to the whole reference in memory, as
+//! samtools does.
 
 use crate::error::{Error, Result, fmt_err};
 use std::collections::HashMap;
@@ -22,17 +29,16 @@ pub trait Reference: Send + Sync {
     fn fetch(&self, name: &str, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()>;
 
     /// The whole of sequence `name` (`len` bases), for slices whose reads
-    /// lie on several sequences. Implementations should cache it: such
-    /// slices are common, and the default fetches it every time.
+    /// lie on several sequences. Readers and writers ask for each sequence
+    /// once per slice; implementations should cache it, as [`Fasta`] and
+    /// [`InMemory`] do, since a file not sorted by position asks for every
+    /// sequence in every slice. The default fetches it every time.
     fn sequence(&self, name: &str, len: u64) -> Result<Arc<Vec<u8>>> {
         let mut v = Vec::with_capacity(len as usize);
         self.fetch(name, 0, len, &mut v)?;
         Ok(Arc::new(v))
     }
 }
-
-/// How many whole sequences [`Fasta`] keeps.
-const CACHED: usize = 4;
 
 /// One `.fai` line.
 #[derive(Clone, Debug)]
@@ -49,7 +55,7 @@ enum Store {
     /// BGZF: (compressed offset, uncompressed offset) of every block
     Bgzf(File, Vec<(u64, u64)>),
     /// the whole file in memory (upper case, no line breaks)
-    Memory(HashMap<String, Vec<u8>>),
+    Memory(HashMap<String, Arc<Vec<u8>>>),
 }
 
 /// A FASTA reference; see the [module docs](self).
@@ -57,9 +63,15 @@ pub struct Fasta {
     fai: HashMap<String, FaiEntry>,
     store: Store,
     path: PathBuf,
-    /// whole sequences, most recently used last
-    cache: Mutex<Vec<(String, Arc<Vec<u8>>)>>,
+    /// whole sequences loaded, each behind its own lock so that different
+    /// sequences load at the same time and each loads once (UC-01: up to
+    /// 0.2.6 only the last 4 were kept, and a CRAM in query order reloaded
+    /// a whole sequence for nearly every read)
+    cache: Mutex<HashMap<String, Slot>>,
 }
+
+/// One whole sequence in [`Fasta`]'s cache: empty until it is loaded.
+type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
 
 impl Fasta {
     /// Opens `path`: through its `.fai` when there is one and the file is
@@ -88,7 +100,8 @@ impl Fasta {
         } else {
             Box::new(File::open(&path)?)
         };
-        let seqs = read_all(BufReader::with_capacity(1 << 20, r))?;
+        let seqs: HashMap<String, Arc<Vec<u8>>> =
+            read_all(BufReader::with_capacity(1 << 20, r))?.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
         let fai = seqs
             .iter()
             .map(|(k, v)| (k.clone(), FaiEntry { len: v.len() as u64, offset: 0, line_bases: 0, line_width: 0 }))
@@ -105,32 +118,41 @@ impl Fasta {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    fn unknown(&self, name: &str) -> Error {
+        Error::Reference(format!("no sequence {name} in {}", self.path.display()))
+    }
 }
 
 impl Reference for Fasta {
     fn sequence(&self, name: &str, len: u64) -> Result<Arc<Vec<u8>>> {
-        // the lock is held while loading, so threads wanting the same
-        // sequence wait for one load instead of each doing it
-        let mut c = self.cache.lock().map_err(|_| Error::Reference("cache lock poisoned".into()))?;
-        if let Some(i) = c.iter().position(|e| e.0 == name) {
-            let e = c.remove(i);
-            let s = Arc::clone(&e.1);
-            c.push(e);
-            return Ok(s);
+        if let Store::Memory(m) = &self.store {
+            return m.get(name).cloned().ok_or_else(|| self.unknown(name));
         }
-        let mut v = Vec::with_capacity(len as usize);
+        let poisoned = || Error::Reference("reference cache lock poisoned".into());
+        let slot = {
+            let mut c = self.cache.lock().map_err(|_| poisoned())?;
+            match c.get(name) {
+                Some(s) => Arc::clone(s),
+                None => Arc::clone(c.entry(name.to_string()).or_default()),
+            }
+        };
+        // held while loading, so threads wanting the same sequence wait for
+        // one load instead of each doing it; other sequences load meanwhile
+        let mut s = slot.lock().map_err(|_| poisoned())?;
+        if let Some(b) = &*s {
+            return Ok(Arc::clone(b));
+        }
+        let mut v = Vec::with_capacity(self.len(name).unwrap_or(len) as usize);
         self.fetch(name, 0, len, &mut v)?;
-        let s = Arc::new(v);
-        if c.len() >= CACHED {
-            c.remove(0);
-        }
-        c.push((name.to_string(), Arc::clone(&s)));
-        Ok(s)
+        let b = Arc::new(v);
+        *s = Some(Arc::clone(&b));
+        Ok(b)
     }
 
     fn fetch(&self, name: &str, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
         let Some(e) = self.fai.get(name) else {
-            return Err(Error::Reference(format!("no sequence {name} in {}", self.path.display())));
+            return Err(self.unknown(name));
         };
         let end = end.min(e.len);
         if start >= end {

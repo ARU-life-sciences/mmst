@@ -306,7 +306,9 @@ Reference (-T).
   fastq) and to write CRAM with mapped reads. Index it (samtools faidx; bgzip
   it first if compressed): mmst then reads only the regions it needs. A FASTA
   compressed with plain gzip is read whole into memory first, which is slow
-  for large genomes.
+  for large genomes. A CRAM not sorted by position (in read-name or query
+  order, as mmat writes) needs whole sequences: mmst keeps each one it loads,
+  so memory grows up to the size of the reference, as with samtools.
 
 Output.
   Write compressed FASTQ directly (-o reads.fq.gz): it is compressed on all

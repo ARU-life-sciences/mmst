@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.7 (Newtonia) - 2026-12-16
+
+Reading CRAMs not sorted by position.
+
+- A CRAM whose slices hold reads on several sequences (one in read-name or
+  query order, such as mmat's) now reads about as fast as samtools reads it.
+  Each change of sequence from one read to the next asked the reference for
+  the whole sequence again, and `Fasta` kept only the last 4, so nearly
+  every read loaded a whole chromosome. On mmat's CRAM of two Pieris genomes
+  (271k alignments, 6 threads) 0.2.6 took 807 s and samtools 1.7 s; 0.2.7
+  takes 1.1 s. `Fasta` now keeps every whole sequence it loads, and reading
+  and writing CRAM ask for each sequence once per slice. Memory grows up to
+  the size of the reference, as samtools': 0.73 GB against samtools'
+  0.67 GB there, and 3.4 GB against 3.2 GB for two bat genomes (2.2 Gb).
+  UC-01 in `tests/regress.rs`.
+- Writing such records to CRAM (`view -o`) had the same cost: 3.2 s for the
+  Pieris CRAM, which 0.2.6 had not finished after 20 minutes.
+- A reference compressed with plain gzip, which is read whole into memory,
+  now hands out its sequences without copying them.
+
+Sorted CRAMs read in the same time as before.
+
 ## 0.2.6 (Arberella) - 2026-12-14
 
 A fix to the run log: `--log FILE` naming an input no longer overwrites it.
