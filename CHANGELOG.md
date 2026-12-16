@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-BAM indexes (`.bai`, `.csi`), BAM region queries and `view -c`.
+BAM indexes (`.bai`, `.csi`), BAM region queries, `view -c`, and `tabix`.
 
 - `mmst index FILE.bam` writes FILE.bam.bai, or with `-c` FILE.bam.csi
   (`-m INT` sets the CSI's smallest bins, 2^14 by default; `-o OUT`, or
@@ -24,17 +24,24 @@ BAM indexes (`.bai`, `.csi`), BAM region queries and `view -c`.
 - `view -c` prints the number of records kept, as `samtools view -c`, for
   CRAM, BAM and SAM (regions on CRAM and BAM); with `-o` the count goes to
   that file.
+- `mmst tabix`: tabix 1.20's indexing of BGZF-compressed text (`-p
+  gff|bed|sam|vcf|gaf`, or `-s -b -e -S -c -0`; `-C` and `-m` for a `.csi`;
+  `-f`) and its queries (`-h`, `-H`, `-l`, `-R`, `-T`, `--separate-regions`).
+  The `.tbi` and `.csi` are tabix's once inflated, and the lines printed
+  are tabix's. Plain gzip and unsorted input are refused as tabix refuses
+  them.
 - Library: `mmst::hts_index` reads, writes and queries `.bai`, `.csi` and
   `.tbi`; its `Builder` is htslib's `hts_idx_push`/`hts_idx_finish`, fed
   records in file order, so a BAM writer can index as it writes.
   `build_bam` indexes a BAM file, `bam_region` reads a region on all
   threads, `parse_region` and `locate` parse regions and find indexes as
-  htslib does. `bam::Reader` gives virtual offsets (`voffset`,
+  htslib does. `mmst::tabix` has tabix's presets, line parsing, indexing
+  and queries. `bam::Reader` gives virtual offsets (`voffset`,
   `header_end`, `next_placed`, `seek_virtual`) and reads as fast as before:
   `flagstat` on a 9 GB HiFi BAM with 8 threads took 9.27 s against 0.2.6's
   9.22 s (medians of three).
 - IX-01 in `tests/regress.rs`; `tests/index.rs` compares with files
-  samtools 1.20 made (`dev/index/fixtures.sh`).
+  samtools and tabix 1.20 made (`dev/index/fixtures.sh`).
 
 ## 0.2.6 (Arberella) - 2026-12-14
 

@@ -22,6 +22,7 @@ Commands:
   depth      aligned bases and mean depth in windows, as BED
   fastq      reads as FASTQ, optionally gzipped and split    (samtools fastq)
   index      BAM (.bai, .csi) and CRAM (.crai) indexes       (samtools index)
+  tabix      index and query BGZF-compressed VCF, BED, GFF   (tabix)
   contacts   Hi-C contacts from aligned pairs or chimeric reads
   blocks     codec and size of each kind of block in a CRAM file
 
@@ -254,6 +255,52 @@ Examples:
   mmst index aln.bam && mmst view aln.bam chrX:1-1000000 | wc -l
   mmst index big_genome.bam -c";
 
+const TABIX: &str = "mmst tabix: index and query BGZF-compressed text, as tabix
+
+Usage:
+  mmst tabix FILE.gz [-p PRESET] [options]       index: FILE.gz.tbi (or .csi)
+  mmst tabix FILE.gz REGION... [-h]              the lines of each region
+  mmst tabix FILE.gz -l                          the sequences in the index
+
+FILE.gz is text sorted by sequence and position (VCF, BED, GFF, GTF, SAM or
+any tab-separated table), compressed with bgzip; plain gzip cannot be
+indexed. The index is the one tabix 1.20 writes (the same content,
+compressed by another deflate), and lines are printed as tabix prints them.
+As tabix, lines that do not parse are skipped with a warning when indexing,
+and lines out of order stop it.
+
+Indexing:
+  -p PRESET       gff (default), bed, sam, vcf or gaf; without -p and the
+                  options below, chosen by name (.gff.gz, .bed.gz, .sam.gz,
+                  .vcf.gz, .gaf.gz) or by a ##fileformat=VCF first line
+  -s COL          sequence name column (1-based)
+  -b COL          start column
+  -e COL          end column (0: none, the end is the start)
+  -0              starts are 0-based, as BED
+  -c CHAR         lines starting with CHAR are headers (default #)
+  -S N            skip the first N lines
+  -C              write FILE.gz.csi instead (for sequences over 512 Mb)
+  -m INT          a .csi whose smallest bins are 2^INT bases (default 14)
+  -f              overwrite an index that is newer than the file
+
+Regions (chr, chr:FROM-TO, chr:FROM, as for view; '.' is the whole file):
+  -h              print the header lines first
+  -H              print only the header lines
+  -R FILE         also the regions in FILE (BED if named .bed, .bed.gz or
+                  .bed.bgz; else chr, chr POS or chr FROM TO, 1-based), first
+  -T FILE         only lines overlapping the regions in FILE
+  --separate-regions
+                  print '#REGION' before each region's lines
+  -l              list the sequences, in index order
+
+  -j N            threads for inflating while indexing (default: all cores)
+
+Examples:
+  mmst tabix calls.vcf.gz && mmst tabix calls.vcf.gz chr1:1-1000000 | wc -l
+  mmst tabix genes.gff3.gz -p gff -f
+  mmst tabix peaks.bed.gz -C
+  mmst tabix calls.vcf.gz -h chrX:2,000,000-2,100,000";
+
 const CONTACTS: &str = "mmst contacts: Hi-C contacts from an aligned CRAM
 
 Usage: mmst contacts FILE.cram [-q MAPQ] [--keep-dup] [--no-chimeric] [--summary] [-j N]
@@ -358,6 +405,7 @@ pub fn page(name: &str) -> Option<&'static str> {
         "index" => INDEX,
         "contacts" => CONTACTS,
         "blocks" => BLOCKS,
+        "tabix" => TABIX,
         "performance" | "speed" => PERFORMANCE,
         _ => return None,
     })
@@ -425,6 +473,25 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("--no-provenance", false), ("--provenance-full", false),
         ],
         "blocks" => &[("-c", true), ("--no-provenance", false), ("--provenance-full", false)],
+        "tabix" => &[
+            ("-p", true), ("--preset", true),
+            ("-s", true), ("--sequence", true),
+            ("-b", true), ("--begin", true),
+            ("-e", true), ("--end", true),
+            ("-S", true), ("--skip-lines", true),
+            ("-c", true), ("--comment", true),
+            ("-0", false), ("--zero-based", false),
+            ("-C", false), ("--csi", false),
+            ("-m", true), ("--min-shift", true),
+            ("-f", false), ("--force", false),
+            ("-l", false), ("--list-chroms", false),
+            ("-h", false), ("--print-header", false),
+            ("-H", false), ("--only-header", false),
+            ("-R", true), ("--regions", true),
+            ("-T", true), ("--targets", true),
+            ("--separate-regions", false),
+            ("-j", true),
+        ],
         _ => return None,
     })
 }

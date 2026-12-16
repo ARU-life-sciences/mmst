@@ -21,6 +21,7 @@ mmst needs Rust 1.91 or later. Binaries for Linux (x86_64) and macOS are on the 
 | `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5] [--cram-version 3.0]` | CRAM 3.1 (`samtools view -C`; 3.0 on request), from CRAM, BAM or SAM |
 | `mmst index FILE.cram [-o OUT.crai]` | `samtools index` |
 | `mmst index FILE.bam [-c] [-m 14] [-o OUT]` | `samtools index`: `.bai`, or `.csi` with `-c` |
+| `mmst tabix FILE.gz [-p vcf\|bed\|gff\|sam] [-C]`, `mmst tabix FILE.gz REGION... [-h]` | `tabix`: the `.tbi` (or `.csi`) of sorted, BGZF-compressed text, and the lines in regions |
 | `mmst flagstat FILE.cram` | `samtools flagstat` |
 | `mmst idxstats FILE.cram` | `samtools idxstats` |
 | `mmst depth FILE.cram [-w 10000] [-Q MAPQ] [-F 0x704]` | aligned bases and mean depth per window (BED; sums as `samtools bedcov -j`) |
@@ -75,6 +76,7 @@ The library also provides:
 - **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container; `convert` does a whole file.
 - **`index::build`:** the `.crai` of a CRAM file.
 - **`hts_index`:** `.bai`, `.csi` and `.tbi`: reading, writing and queries, and `Builder`, htslib's index builder, fed records in file order (by `hts_index::build_bam` for a BAM file, or by a writer as it writes); BAM region queries on all threads.
+- **`tabix`:** tabix's presets and line parsing, indexing BGZF-compressed text, and queries.
 - **`hic::contacts`:** Hi-C contacts, from read pairs or from chimeric `SA:Z` alignments in read-1-only files (`contacts_any` for BAM and SAM).
 - **`Records`:** reusable storage, so decoding reuses buffers instead of allocating.
 
@@ -88,18 +90,19 @@ The library also provides:
 | Fields | everything in SAM, plus MD/NM regenerated as htslib does |
 | References | FASTA (plain or BGZF with `.fai`, or in memory), embedded references, or your own `Reference` |
 
-Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip, and libbz2-rs-sys. Writing BGZF (`fastq`'s `.gz` outputs, `.crai`, `.csi`) uses libdeflate, built from C, through the mm* tools' shared writer in mm-io; CRAM's gzip blocks are compressed with zlib-rs. BAM output is not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
+Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip blocks, zlib-rs for other gzip, and libbz2-rs-sys. Writing BGZF (`fastq`'s `.gz` outputs, `.crai`, `.csi`, `.tbi`) uses libdeflate, built from C, through the mm* tools' shared writer in mm-io; CRAM's gzip blocks are compressed with zlib-rs. BAM output is not supported, nor writing fqzcomp or arith (samtools' "small" and "archive" profiles).
 
 ## Validation
 
-**Byte-identical to samtools 1.20** (`view`, `view -c`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries, `index`; without mmst's provenance record and samtools' `@PG`):
+**Byte-identical to samtools 1.20** (`view`, `view -c`, `flagstat`, `idxstats`, `fastq`, `bedcov -j` sums, region queries, `index`, and tabix 1.20's `tabix`; without mmst's provenance record and samtools' `@PG`):
 - **Test suite:** synthetic reads (`tests/data/make.py`) covering every CIGAR operation, reference Ns, attached and detached mates, unmapped, secondary and supplementary records, and every tag type. They are written as CRAM 3.0 and as CRAM 3.1 in the normal, small and archive profiles.
 - **ToL Hi-C CRAMs:** 1.59M records from four pipeline generations, and a crumble-processed file.
 - **CRAM 3.1:** the same Hi-C reads rewritten in each 3.1 profile.
 - **PacBio HiFi:** a whole ToL PacBio CRAM (long reads, supplementary alignments, two read groups).
 - **ToL pipeline outputs:** flagstat and idxstats match the files the pipeline wrote, for whole Hi-C and PacBio CRAMs; so does the `.crai` from `mmst index`.
 - **BAM and SAM input:** SAM, FASTQ, flagstat and idxstats match samtools on the test data and on a raw ToL HiFi BAM; flagstat also on a whole 9 GB HiFi BAM and 10 GB of a samtools-sorted Hi-C BAM, whose SAM output is unchanged from 0.2.1.
-- **Indexes and BAM regions:** the `.bai` is samtools' byte for byte, and the `.csi` is the same once inflated (mmst compresses it with libdeflate, htslib with zlib). Generated BAMs (`dev/index/gen.py`: reads across bin boundaries from 16 kb to 64 Mb, a 600 Mb sequence, `*` CIGARs, placed unmapped mates, reads without a reference, a 70,001-operation CIGAR kept in a CG tag, empty and unsorted files), also rewritten into BGZF blocks of one record, of a few bytes, and with empty blocks between: 20 BAM files, 100 index builds and 683 `view` calls over 20,045 regions, none differing (`dev/index/compare.sh`). A whole sorted Hi-C BAM (70 GB): both indexes; 150 random regions (1 bp to 2 Mb) one at a time, and the first 100,000 records of `*` and `.`; and `view -c -F 0x904 -q 10` over 155 more regions with `*` and `.` among them (656,262,235 records), and `view -c` over 50 through the `.csi`. A raw HiFi BAM (9 GB, no references): both indexes, `*` and `.`.
+- **Indexes and BAM regions:** the `.bai` is samtools' byte for byte, and the `.csi` and `.tbi` are the same once inflated (mmst compresses them with libdeflate, htslib with zlib). Generated BAMs (`dev/index/gen.py`: reads across bin boundaries from 16 kb to 64 Mb, a 600 Mb sequence, `*` CIGARs, placed unmapped mates, reads without a reference, a 70,001-operation CIGAR kept in a CG tag, empty and unsorted files), also rewritten into BGZF blocks of one record, of a few bytes, and with empty blocks between: 20 BAM files, 100 index builds and 683 `view` calls over 20,045 regions, none differing (`dev/index/compare.sh`). A whole sorted Hi-C BAM (70 GB): both indexes; 150 random regions (1 bp to 2 Mb) one at a time, and the first 100,000 records of `*` and `.`; and `view -c -F 0x904 -q 10` over 155 more regions with `*` and `.` among them (656,262,235 records), and `view -c` over 50 through the `.csi`. A raw HiFi BAM (9 GB, no references): both indexes, `*` and `.`.
+- **tabix:** generated VCF (END tags, symbolic alleles, `##contig` lengths), BED, GFF3, SAM, a table read with `-s -b -e -S -c -0`, CRLF lines, positions past 2^29 and files tabix refuses (`dev/index/tabix_compare.sh`): 19 files and 574 query calls over 4,333 regions, none differing. An Ensembl GFF3 (*Bombus terrestris*, 620,863 lines): both indexes, and 304 regions (749,229 lines) one at a time and together with `-h`, `-l`, `-R` and `-H`.
 - **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
 - **hts-specs test files** (github.com/samtools/hts-specs, made to break decoders): 651 of 801 `view`, `flagstat` and `fastq` runs give samtools' output; the rest are lzma (unsupported), input samtools only warns about (mmst stops) or that mmst need not decode, and two deliberate differences, listed in `dev/hts-specs/README.md`. All 197 codec test streams decode exactly. mmst's CRAMs of these files pass jkbonfield's samval, or draw the same codes as samtools' own CRAMs of them.
 

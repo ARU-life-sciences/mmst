@@ -32,7 +32,7 @@ fn main() {
                 Some(t) => match help::page(t) {
                     Some(p) if help::spec(t).is_some() => println!("{p}\n\n{}", help::RUN_LOG_OPTIONS),
                     Some(p) => println!("{p}"),
-                    None => die(&format!("no help on '{t}'; commands: view flagstat idxstats depth fastq index contacts blocks; or: mmst help performance")),
+                    None => die(&format!("no help on '{t}'; commands: view flagstat idxstats depth fastq index tabix contacts blocks; or: mmst help performance")),
                 },
             }
             return;
@@ -44,8 +44,8 @@ fn main() {
         die(&format!("unknown command '{cmd}' (mmst --help lists the commands)"));
     };
     let page = help::page(cmd).expect("every command has a page");
-    // view's -h is samtools' "with header"; elsewhere it is help
-    if args.iter().any(|a| a == "--help" || (a == "-h" && cmd != "view")) {
+    // view's -h is samtools' "with header" (tabix's: print the header); elsewhere it is help
+    if args.iter().any(|a| a == "--help" || (a == "-h" && !matches!(cmd, "view" | "tabix"))) {
         println!("{page}\n\n{}", help::RUN_LOG_OPTIONS);
         return;
     }
@@ -79,7 +79,7 @@ fn main() {
     let legacy_out = (cmd == "index" && positional.len() == 2 && !given.iter().any(|(n, _)| *n == "-o"))
         .then(|| positional[1])
         .filter(|o| !std::path::Path::new(o).exists() || [".bai", ".csi", ".crai"].iter().any(|e| o.ends_with(e)));
-    if cmd != "view" && positional.len() > 1 && legacy_out.is_none() {
+    if !matches!(cmd, "view" | "tabix") && positional.len() > 1 && legacy_out.is_none() {
         die(&format!("{cmd}: one FILE only (got {})", positional[1..].join(" ")));
     }
     let regions: Vec<String> = positional[1..].iter().map(|s| s.to_string()).collect();
@@ -96,7 +96,7 @@ fn main() {
     // fingerprinted as read. FASTQ and .crai have no place for it, so fastq and index write none.
     let mut prov = mmio::provenance!()
         .args(std::env::args_os().skip(1))
-        .off(flag("--no-provenance") || flag("--no-PG") || matches!(cmd, "fastq" | "index"))
+        .off(flag("--no-provenance") || flag("--no-PG") || matches!(cmd, "fastq" | "index" | "tabix"))
         .full(flag("--provenance-full"))
         .input(file);
     if let Some(t) = opt("-T") {
@@ -198,6 +198,10 @@ fn main() {
             let out = opt("-o").or(legacy_out).map(String::from);
             Box::new(move || index(file, out, min_shift))
         }
+        "tabix" => {
+            let o = tabix_options(file, &given, &positional[1..]);
+            Box::new(move || tabix(file, &o))
+        }
         "blocks" => {
             let limit = opt("-c")
                 .map(|n| n.parse().unwrap_or(usize::MAX))
@@ -219,6 +223,7 @@ fn main() {
     // data on stdout: no redrawn progress line on the terminal it goes to
     let to_stdout = match cmd {
         "view" => opt("-o").is_none(),
+        "tabix" => tabix_queries(&given, positional.len()),
         "fastq" => ["-o", "-1", "-2", "-0"].iter().all(|o| opt(o).is_none()),
         _ => false,
     };
@@ -250,6 +255,214 @@ fn main() {
 /// An error in the use of a command found once it runs (an unknown region, say).
 fn usage_error(msg: String) -> mmst::Error {
     mmst::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+}
+
+/// `mmst tabix`'s options, as tabix reads them.
+struct TabixOpts {
+    conf: mmst::tabix::Conf,
+    /// 0: a .tbi
+    min_shift: i32,
+    csi: bool,
+    force: bool,
+    list: bool,
+    header: bool,
+    header_only: bool,
+    separate: bool,
+    regions: Vec<String>,
+    regions_file: Option<String>,
+    targets_file: Option<String>,
+}
+
+/// Whether tabix queries (prints lines) rather than indexes: with regions, -H, -R, -T or -l.
+fn tabix_queries(given: &[(&str, Option<&str>)], positional: usize) -> bool {
+    positional > 1
+        || given
+            .iter()
+            .any(|(n, _)| matches!(*n, "-H" | "--only-header" | "-R" | "--regions" | "-T" | "--targets" | "-l" | "--list-chroms"))
+}
+
+/// tabix's options, in the order given (-p replaces the configuration so far).
+fn tabix_options(file: &str, given: &[(&str, Option<&str>)], regions: &[&str]) -> TabixOpts {
+    use mmst::tabix::{Conf, TBX_UCSC};
+    let mut o = TabixOpts {
+        conf: Conf::GFF,
+        min_shift: 0,
+        csi: false,
+        force: false,
+        list: false,
+        header: false,
+        header_only: false,
+        separate: false,
+        regions: regions.iter().map(|s| s.to_string()).collect(),
+        regions_file: None,
+        targets_file: None,
+    };
+    let mut detect = true;
+    let mut line_skip = -1;
+    for &(n, v) in given {
+        let int = || -> i32 {
+            v.and_then(|x| x.parse().ok()).unwrap_or_else(|| die(&format!("tabix: could not parse argument: {n} {}", v.unwrap_or(""))))
+        };
+        match n {
+            "-p" | "--preset" => {
+                detect = false;
+                o.conf = match v.unwrap_or("") {
+                    "bam" | "bcf" | "cram" => die("tabix: indexes text; for BAM and CRAM use mmst index"),
+                    p => Conf::preset(p).unwrap_or_else(|| die(&format!("tabix: the preset string not recognised: '{p}'"))),
+                };
+            }
+            "-s" | "--sequence" => (o.conf.sc, detect) = (int(), false),
+            "-b" | "--begin" => (o.conf.bc, detect) = (int(), false),
+            "-e" | "--end" => (o.conf.ec, detect) = (int(), false),
+            "-S" | "--skip-lines" => (line_skip, detect) = (int(), false),
+            "-c" | "--comment" => {
+                o.conf.meta_char = v.and_then(|c| c.bytes().next()).map_or(0, |c| c as i8 as i32);
+                detect = false;
+            }
+            "-0" | "--zero-based" => {
+                o.conf.preset |= TBX_UCSC;
+                detect = false;
+            }
+            "-C" | "--csi" => o.csi = true,
+            "-m" | "--min-shift" => {
+                o.min_shift = int();
+                if o.min_shift < 0 {
+                    die("tabix: -m takes a positive number");
+                }
+            }
+            "-f" | "--force" => o.force = true,
+            "-l" | "--list-chroms" => o.list = true,
+            "-h" | "--print-header" => o.header = true,
+            "-H" | "--only-header" => (o.header, o.header_only) = (true, true),
+            "-R" | "--regions" => o.regions_file = v.map(String::from),
+            "-T" | "--targets" => o.targets_file = v.map(String::from),
+            "--separate-regions" => o.separate = true,
+            _ => {}
+        }
+    }
+    if line_skip >= 0 {
+        o.conf.line_skip = line_skip;
+    }
+    if detect && !o.list {
+        o.conf = Conf::detect(file);
+    }
+    if o.csi && o.min_shift == 0 {
+        o.min_shift = 14;
+    }
+    if o.min_shift != 0 {
+        o.csi = true;
+    }
+    o
+}
+
+/// `mmst tabix`: index BGZF-compressed text, or print the lines of regions, as tabix 1.20.
+fn tabix(file: &str, o: &TabixOpts) -> mmst::Result<()> {
+    use mmst::tabix::{Note, Tabix};
+    let queries = o.list || !o.regions.is_empty() || o.header_only || o.regions_file.is_some() || o.targets_file.is_some();
+    if !queries {
+        let kind = if o.csi { "csi" } else { "tbi" };
+        let out = format!("{file}.{kind}");
+        if !o.force
+            && let Ok(i) = std::fs::metadata(&out)
+        {
+            let secs = |m: std::io::Result<std::time::SystemTime>| {
+                m.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+            };
+            let f = std::fs::metadata(file).map_err(|e| naming(file)(e.into()))?;
+            if secs(f.modified()) <= secs(i.modified()) {
+                return Err(usage_error("the index file exists. Please use '-f' to overwrite.".into()));
+            }
+        }
+        if !mmst::tabix::is_bgzf(file).map_err(naming(file))? {
+            return Err(usage_error(format!("the compression of '{file}' is not BGZF")));
+        }
+        let size = std::fs::metadata(file).map_err(|e| naming(file)(e.into()))?.len();
+        let progress = mmio::log::progress("reading", Some(size), Unit::Bytes);
+        let (mut unparsed, mut shown) = (0u64, 0);
+        let idx = mmst::tabix::build(file, o.conf, o.min_shift, |n| match n {
+            Note::Unparsed(line) => {
+                unparsed += 1;
+                if shown < 5 {
+                    shown += 1;
+                    mmio::log::warn!("skipping a line that does not parse (wrong -p?): \"{}\"", String::from_utf8_lossy(&line));
+                }
+            }
+            Note::Clamped => mmio::log::warn!("Coordinate <= 0 detected. Did you forget to use the -0 option?"),
+            Note::IgnoredEnd(end, name, beg) => mmio::log::warn!(
+                "VCF INFO/END={end} is smaller than POS at {}:{beg}; this tag will be ignored (only the first such END is reported)",
+                String::from_utf8_lossy(&name)
+            ),
+        })
+        .map_err(|e| usage_error(format!("failed to index {file}: {e}")))?;
+        progress.add(size);
+        progress.finish();
+        if unparsed > 0 {
+            mmio::log::warn!("{unparsed} lines did not parse and were skipped");
+        }
+        idx.write(&out).map_err(naming(&out))?;
+        step!("wrote {out} ({} sequences)", idx.refs.len());
+        return Ok(());
+    }
+    let t = Tabix::load(file).map_err(|e| usage_error(format!("could not load the .tbi/.csi index of {file}: {e}")))?;
+    let mut w = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    // puts: a line ends at a NUL
+    let put = |w: &mut BufWriter<_>, line: &[u8]| -> std::io::Result<()> {
+        w.write_all(&line[..line.iter().position(|&c| c == 0).unwrap_or(line.len())])?;
+        w.write_all(b"\n")
+    };
+    if o.list {
+        for n in &t.names {
+            put(&mut w, n.as_bytes())?;
+        }
+        return Ok(w.flush()?);
+    }
+    let f = std::fs::File::open(file).map_err(|e| naming(file)(e.into()))?;
+    let mut lines = mmst::tabix::Lines::new(std::io::BufReader::with_capacity(1 << 16, f), false);
+    let mut line = Vec::new();
+    if o.header {
+        while lines.next_line(&mut line)?.is_some() {
+            if line.first().map(|&c| c as i8 as i32) != Some(t.conf.meta_char) {
+                break;
+            }
+            put(&mut w, &line)?;
+        }
+    }
+    if o.header_only {
+        return Ok(w.flush()?);
+    }
+    let mut regions = Vec::new();
+    if let Some(rf) = &o.regions_file {
+        regions = mmst::tabix::RegionList::read(rf).map_err(naming(rf))?.as_regions();
+    }
+    regions.extend(o.regions.iter().cloned());
+    if regions.is_empty() {
+        regions.push(".".into());
+    }
+    let targets = o.targets_file.as_deref().map(|f| mmst::tabix::RegionList::read(f).map_err(naming(f))).transpose()?;
+    for reg in &regions {
+        let Some(q) = t.query(reg) else { continue };
+        let mut found = false;
+        t.read(&mut lines, &q, |line, tid, beg, end| {
+            if let Some(tg) = &targets
+                && !t.names.get(tid as usize).is_some_and(|n| tg.overlaps(n, beg, end - 1))
+            {
+                return Ok(true);
+            }
+            if !found && o.separate {
+                w.write_all(&[o.conf.meta_char as u8])?;
+                w.write_all(reg.as_bytes())?;
+                w.write_all(b"\n")?;
+            }
+            found = true;
+            put(&mut w, line)?;
+            Ok(true)
+        })
+        .map_err(|e| usage_error(format!("reading \"{file}\" failed: {e}")))?;
+    }
+    match w.flush() {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => Ok(r?),
+    }
 }
 
 /// `mmst index`: a .crai for CRAM; for BAM a .bai (`min_shift` 0) or a .csi, as samtools index.

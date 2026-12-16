@@ -258,6 +258,16 @@ pub fn record_name(rec: &[u8]) -> &[u8] {
     n.strip_suffix(b"\0").unwrap_or(n)
 }
 
+/// One whole BGZF block (as [`read_block`] gives it), inflated.
+pub(crate) fn inflate_block(d: &mut zflate::Decompressor, block: &[u8]) -> Result<Vec<u8>> {
+    let n = inflated_len(block)?;
+    let mut v = Vec::with_capacity(n);
+    inflate_into(d, block, &mut v.spare_capacity_mut()[..n])?;
+    // SAFETY: inflate_into wrote all `n` bytes
+    unsafe { v.set_len(n) };
+    Ok(v)
+}
+
 /// The length of the BGZF block whose 18-byte header starts `h`.
 pub(crate) fn block_len(h: &[u8]) -> Result<usize> {
     if h[0] != 0x1f || h[1] != 0x8b || h[3] & 4 == 0 || &h[12..14] != b"BC" {

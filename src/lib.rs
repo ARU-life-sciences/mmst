@@ -181,6 +181,7 @@ pub mod rans_nx16;
 pub mod reference;
 pub mod sam;
 pub mod source;
+pub mod tabix;
 pub mod stats;
 pub mod tok3;
 pub mod write;

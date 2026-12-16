@@ -1,17 +1,18 @@
 #!/bin/bash
-# The fixtures in tests/data/index (for tests/index.rs), made with samtools 1.20 from the
-# inputs gen.py writes:
+# The fixtures in tests/data/index (for tests/index.rs), made with samtools and tabix 1.20 from
+# the inputs gen.py and tabix_gen.py write:
 #
-#   python3 gen.py G && bash fixtures.sh G [WORK]
+#   python3 gen.py G && python3 tabix_gen.py T && bash fixtures.sh G T [WORK]
 #
-# Needs samtools 1.20 on PATH (module load samtools/1.20--h50ea8bc_0). Paths
+# Needs samtools, tabix and bgzip 1.20 on PATH (module load samtools/1.20--h50ea8bc_0). Paths
 # are absolute, as containerised samtools may not see the working directory; if it cannot see
 # tests/data either, give a WORK folder it can see: the files are made there and copied in.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dest=$(cd "$here/../../tests/data" && pwd)/index
-out=${2:-$dest}
+out=${3:-$dest}
 g=$(cd "$1" && pwd)
+t=$(cd "$2" && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 cd "$out"
@@ -35,5 +36,16 @@ mapfile -t regs < "$out/edge.regions"
 samtools view "$out/edge.bam" "${regs[@]}" > "$out/edge.regions.sam" 2> /dev/null
 samtools view -c -F 4 -q 1 "$out/edge.bam" "${regs[@]}" > "$out/edge.count" 2> /dev/null
 
+# tabix: every 20th line of the VCF (with its header) as .tbi, every 15th of the BED as .csi
+awk '/^#/ || NR % 20 == 0' "$t/calls.vcf.txt" | bgzip > "$out/calls.vcf.gz"
+tabix "$out/calls.vcf.gz"
+grep ':' "$t/calls.vcf.regions" | head -40 > "$out/calls.regions"
+mapfile -t regs < "$out/calls.regions"
+tabix -h "$out/calls.vcf.gz" "${regs[@]}" > "$out/calls.regions.out"
+awk '/^#/ || NR % 15 == 0' "$t/peaks.bed.txt" | bgzip > "$out/peaks.bed.gz"
+tabix -C "$out/peaks.bed.gz"
+grep ':' "$t/peaks.bed.regions" | head -40 > "$out/peaks.regions"
+mapfile -t regs < "$out/peaks.regions"
+tabix -h "$out/peaks.bed.gz" "${regs[@]}" > "$out/peaks.regions.out"
 [ "$out" = "$dest" ] || { mkdir -p "$dest"; cp "$out"/* "$dest"/; }
 ls -la "$dest"

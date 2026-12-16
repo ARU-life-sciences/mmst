@@ -1,5 +1,5 @@
 //! htslib's binning index: BAI and CSI for BAM, and TBI (or CSI) for
-//! BGZF-compressed text (tabix), built, written, read and
+//! BGZF-compressed text ([`crate::tabix`]), built, written, read and
 //! queried as htslib 1.20 does.
 //!
 //! The index splits each reference into bins of a binary-octal tree:
@@ -459,8 +459,8 @@ impl Builder {
         Self::new(Format::Csi, n_refs, offset0, min_shift, csi_depth(min_shift, max_len))
     }
 
-    /// The index's meta data: tabix's configuration and sequence names; BAM
-    /// indexes have none.
+    /// The index's meta data: tabix's configuration and sequence names (see
+    /// [`crate::tabix`]); BAM indexes have none.
     pub fn set_meta(&mut self, meta: Vec<u8>) {
         self.meta = meta;
     }

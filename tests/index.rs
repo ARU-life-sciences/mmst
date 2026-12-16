@@ -1,6 +1,6 @@
-//! BAM indexes (.bai, .csi) and BAM region queries, against files samtools 1.20 made
-//! (tests/data/index, written by dev/index/fixtures.sh). The comparison on more and larger
-//! inputs is dev/index/compare.sh, which needs samtools.
+//! BAM indexes (.bai, .csi), BAM region queries and tabix, against files samtools and tabix
+//! 1.20 made (tests/data/index, written by dev/index/fixtures.sh). The comparisons on more and
+//! larger inputs are dev/index/compare.sh and tabix_compare.sh, which need samtools.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,7 +82,7 @@ fn csi_is_samtools_inflated() {
 
 #[test]
 fn library_index_reads_back_and_rewrites_the_same() {
-    for name in ["edge.bam.bai", "edge.bam.csi"] {
+    for name in ["edge.bam.bai", "edge.bam.csi", "calls.vcf.gz.tbi"] {
         let idx = mmst::hts_index::Index::read(data(name)).expect("read index");
         let want = if name.ends_with(".bai") { std::fs::read(data(name)).unwrap() } else { inflate(&data(name)) };
         assert_eq!(idx.to_bytes(), want, "{name}");
@@ -149,4 +149,51 @@ fn bam_regions_need_an_index() {
     let r = mmst(&["view", s(&d.join("edge.bam")), "c1"]);
     assert_eq!(r.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&r.stderr).contains("regions need an index"));
+}
+
+#[test]
+fn tabix_index_is_tabix_inflated() {
+    let d = tmp_dir("tabix");
+    copy_in(&d, &["calls.vcf.gz", "peaks.bed.gz"]);
+    let r = mmst(&["tabix", s(&d.join("calls.vcf.gz"))]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(inflate(&d.join("calls.vcf.gz.tbi")), inflate(&data("calls.vcf.gz.tbi")));
+    let r = mmst(&["tabix", "-C", s(&d.join("peaks.bed.gz"))]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(inflate(&d.join("peaks.bed.gz.csi")), inflate(&data("peaks.bed.gz.csi")));
+    // an index newer than the file is kept unless -f
+    let r = mmst(&["tabix", s(&d.join("calls.vcf.gz"))]);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("the index file exists. Please use '-f' to overwrite."));
+    assert!(mmst(&["tabix", "-f", s(&d.join("calls.vcf.gz"))]).status.success());
+}
+
+#[test]
+fn tabix_queries_are_tabix() {
+    for (gz, idx, regions, out) in [
+        ("calls.vcf.gz", "calls.vcf.gz.tbi", "calls.regions", "calls.regions.out"),
+        ("peaks.bed.gz", "peaks.bed.gz.csi", "peaks.regions", "peaks.regions.out"),
+    ] {
+        let d = tmp_dir(&format!("tq-{gz}"));
+        copy_in(&d, &[gz, idx]);
+        let regs = lines(regions);
+        let input = d.join(gz);
+        let mut a = vec!["tabix", s(&input), "-h"];
+        a.extend(regs.iter().map(String::as_str));
+        let r = mmst(&a);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(r.stdout == std::fs::read(data(out)).unwrap(), "{gz}: output differs from tabix'");
+    }
+}
+
+#[test]
+fn tabix_refuses_plain_gzip() {
+    let d = tmp_dir("plain");
+    let p = d.join("x.bed.gz");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, b"c1\t1\t5\n").unwrap();
+    std::fs::write(&p, gz.finish().unwrap()).unwrap();
+    let r = mmst(&["tabix", s(&p)]);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("is not BGZF"));
 }
