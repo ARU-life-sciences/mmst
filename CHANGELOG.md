@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (Harpalyce) - 2026-12-16
 
 Writing BAM, with its index; BAM indexes (`.bai`, `.csi`), BAM region
 queries, `view -c`, and `tabix`.
