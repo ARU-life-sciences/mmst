@@ -21,7 +21,7 @@ Commands:
   idxstats   mapped and unmapped reads per reference         (samtools idxstats)
   depth      aligned bases and mean depth in windows, as BED
   fastq      reads as FASTQ, optionally gzipped and split    (samtools fastq)
-  index      the .crai index of a CRAM file                  (samtools index)
+  index      BAM (.bai, .csi) and CRAM (.crai) indexes       (samtools index)
   contacts   Hi-C contacts from aligned pairs or chimeric reads
   blocks     codec and size of each kind of block in a CRAM file
 
@@ -67,6 +67,11 @@ Regions (CRAM with an index, FILE.cram.crai; make one with 'mmst index'):
   chr:FROM        from FROM to the end
   '*'             unmapped reads without a position (quote it in the shell)
 Records overlapping each region are printed, region by region, in file order.
+BAM takes regions too, with an index (FILE.bam.csi or FILE.bam.bai, as
+samtools looks for them): also chr:-TO, k/M/G suffixes (chr1:1.5M-2M),
+{name}:FROM-TO for names with ':' in them, and '.' (the whole file). As
+samtools, a region that is invalid or names no sequence is skipped with a
+warning, and a record in two regions is printed twice.
 
 Options:
   -T REF.fa       reference FASTA (plain or BGZF with a .fai, or gzip). CRAM
@@ -76,6 +81,7 @@ Options:
                   '=' for them. Also needed to write CRAM with mapped reads.
   -h              print the header too (as samtools; help is --help here)
   -H              print the header only
+  -c              print only the number of records kept (to OUT with -o)
   -f FLAGS        keep records with all of FLAGS set (decimal, or hex with 0x)
   -F FLAGS        drop records with any of FLAGS set
   -q MAPQ         keep records with mapping quality at least MAPQ
@@ -108,6 +114,7 @@ Examples:
                                                 primary mapped reads with MAPQ
                                                 at least 20 in a region
   mmst view aln.cram '*' | wc -l                unplaced unmapped reads
+  mmst view aln.bam chr2:1-100000 -c -F 0x904   primary mapped reads in a region
   mmst view aln.bam -T ref.fa -o aln.cram --write-index
                                                 BAM to indexed CRAM 3.1
   mmst view hifi.bam -o hifi.cram               unaligned reads: no reference
@@ -215,22 +222,37 @@ Examples:
   mmst fastq aln.cram -T ref.fa -F 0x904 | head -8     primary mapped reads only
   mmst fastq reads.cram -n | wc -l";
 
-const INDEX: &str = "mmst index: the CRAM index (.crai), as samtools index
+const INDEX: &str = "mmst index: the index of a BAM (.bai, .csi) or CRAM (.crai) file, as samtools index
 
-Usage: mmst index FILE.cram [-o OUT.crai] [-j N]
+Usage:
+  mmst index FILE.cram [-o OUT.crai] [-j N]
+  mmst index FILE.bam [-c] [-m INT] [-o OUT] [-j N]
 
 Writes FILE.cram.crai (or OUT.crai), the same file samtools index writes. It
 lists each slice's reference span and where it is in the file, so that
 'mmst view FILE.cram REGION' (and samtools) read only the containers a region
 needs. The CRAM file should be sorted by coordinate.
 
+For BAM it writes FILE.bam.bai, or with -c FILE.bam.csi: the files samtools
+index 1.20 writes (the .bai byte for byte; the .csi with the same content,
+compressed by another deflate). The BAM file must be sorted by coordinate;
+as samtools, mmst stops at the first record out of order. A .bai holds
+positions up to 512 Mb (2^29); longer sequences need a .csi. The file is
+read and parsed on all threads.
+
 Options:
-  -o OUT.crai  where to write the index (default FILE.cram.crai)
+  -o OUT       where to write the index (default FILE.cram.crai, FILE.bam.bai
+               or FILE.bam.csi); 'mmst index IN.bam OUT.bai' also works
+  -b           BAM: a .bai (the default)
+  -c           BAM: a .csi
+  -m INT       BAM: a .csi whose smallest bins are 2^INT bases (default 14)
   -j N         threads (default: all cores)
 
 Examples:
   mmst index aln.cram
-  mmst index aln.cram && mmst view aln.cram chrX:1-1000000 -T ref.fa | wc -l";
+  mmst index aln.cram && mmst view aln.cram chrX:1-1000000 -T ref.fa | wc -l
+  mmst index aln.bam && mmst view aln.bam chrX:1-1000000 | wc -l
+  mmst index big_genome.bam -c";
 
 const CONTACTS: &str = "mmst contacts: Hi-C contacts from an aligned CRAM
 
@@ -365,6 +387,7 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("-T", true),
             ("-h", false),
             ("-H", false),
+            ("-c", false),
             ("-f", true),
             ("-F", true),
             ("-q", true),
@@ -392,7 +415,7 @@ pub fn spec(cmd: &str) -> Option<&'static [(&'static str, bool)]> {
             ("-l", true),
             ("-j", true),
         ],
-        "index" => &[("-o", true), ("-j", true)],
+        "index" => &[("-o", true), ("-b", false), ("-c", false), ("-m", true), ("-j", true)],
         "contacts" => &[
             ("-q", true),
             ("--keep-dup", false),

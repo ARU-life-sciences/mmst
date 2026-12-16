@@ -140,6 +140,65 @@ where
     for_each_container_with(reader, batch, want, &Context::default(), per, sink)
 }
 
+/// The ordered walk of [`for_each_container_with`] over anything: `next`
+/// (on a reader thread) gives items until None, `per` runs on rayon's pool,
+/// and `sink` gets the results in order (`false` stops), with at most
+/// `window` items in flight.
+pub(crate) fn ordered<C, T, N, P, S>(window: usize, mut next: N, per: P, mut sink: S) -> Result<()>
+where
+    C: Send,
+    T: Send,
+    N: FnMut() -> Result<Option<C>> + Send,
+    P: Fn(C) -> Result<T> + Sync,
+    S: FnMut(T) -> Result<bool>,
+{
+    use std::sync::mpsc::{channel, sync_channel};
+    let window = window.max(2);
+    let (permit_tx, permit_rx) = sync_channel::<()>(window);
+    for _ in 0..window {
+        permit_tx.send(()).expect("permits");
+    }
+    let (work_tx, work_rx) = sync_channel::<(usize, Result<C>)>(window);
+    let (done_tx, done_rx) = channel::<(usize, Result<T>)>();
+    let per = &per;
+    std::thread::scope(move |sc| {
+        sc.spawn(move || {
+            for i in 0.. {
+                if permit_rx.recv().is_err() {
+                    return;
+                }
+                let msg = match next() {
+                    Ok(Some(c)) => Ok(c),
+                    Ok(None) => return,
+                    Err(e) => Err(e),
+                };
+                let stop = msg.is_err();
+                if work_tx.send((i, msg)).is_err() || stop {
+                    return;
+                }
+            }
+        });
+        sc.spawn(move || {
+            work_rx.into_iter().par_bridge().for_each_with(done_tx, |tx, (i, c)| {
+                let _ = tx.send((i, c.and_then(per)));
+            });
+        });
+        let mut want = 0usize;
+        let mut pending = std::collections::BTreeMap::new();
+        for (i, r) in done_rx {
+            pending.insert(i, r);
+            while let Some(r) = pending.remove(&want) {
+                want += 1;
+                if !sink(r?)? {
+                    return Ok(());
+                }
+                let _ = permit_tx.send(());
+            }
+        }
+        Ok(())
+    })
+}
+
 /// [`for_each_container`] with a header and reference for decoding.
 ///
 /// Containers go to whichever thread is free, and results are put back in

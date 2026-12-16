@@ -359,3 +359,56 @@ fn cl01_view_n_limits_the_records_written_to_cram() {
         }
     }
 }
+
+/// IX-01 (found while writing BAM region queries, 2026-12-16): a region's last chunk can end
+/// inside a record that is cut across two BGZF blocks; the reader stopped at the chunk's last
+/// block and lost that record, and dropped the bytes it had read past it. Here edge.bam (from
+/// tests/data/index) is cut into blocks of 77 bytes, also with an empty block after each, then
+/// indexed by mmst and queried: the records must be samtools' for the original layout.
+#[test]
+fn ix01_regions_over_records_cut_across_blocks() {
+    use std::io::Read;
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/index");
+    let mut raw = Vec::new();
+    flate2::read::MultiGzDecoder::new(std::fs::File::open(data.join("edge.bam")).unwrap())
+        .read_to_end(&mut raw)
+        .unwrap();
+    let regions: Vec<String> = std::fs::read_to_string(data.join("edge.regions")).unwrap().lines().map(String::from).collect();
+    let want = std::fs::read(data.join("edge.regions.sam")).unwrap();
+    let count = std::fs::read_to_string(data.join("edge.count")).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ix01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mmst = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(args)
+            .env("MM_LOG", "quiet")
+            .output()
+            .expect("run mmst");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    for empty_between in [false, true] {
+        let mut bam = Vec::new();
+        for piece in raw.chunks(77) {
+            mmst::bgzf::block(piece, 6, &mut bam);
+            if empty_between {
+                mmst::bgzf::block(&[], 6, &mut bam);
+            }
+        }
+        bam.extend_from_slice(mmst::bgzf::EOF);
+        let path = dir.join(format!("cut{}.bam", empty_between as u8));
+        std::fs::write(&path, &bam).unwrap();
+        let p = path.to_str().unwrap();
+        for index in [&[][..], &["-c"]] {
+            let _ = std::fs::remove_file(format!("{p}.bai"));
+            let _ = std::fs::remove_file(format!("{p}.csi"));
+            mmst(&[&["index", p][..], index].concat());
+            let mut args = vec!["view", p];
+            args.extend(regions.iter().map(String::as_str));
+            assert!(mmst(&args) == want, "empty blocks {empty_between}, index {index:?}: records differ from samtools'");
+            args.extend(["-c", "-F", "4", "-q", "1"]);
+            assert_eq!(String::from_utf8(mmst(&args)).unwrap(), count, "empty blocks {empty_between}, index {index:?}");
+        }
+    }
+}

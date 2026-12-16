@@ -172,6 +172,7 @@ pub mod encoding;
 pub mod error;
 pub mod fqzcomp;
 pub mod hic;
+pub mod hts_index;
 pub mod index;
 pub mod io;
 pub mod par;
