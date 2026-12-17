@@ -26,12 +26,17 @@ use std::io::Read;
 use std::mem::MaybeUninit;
 use std::sync::mpsc;
 
-/// Compressed bytes read per batch of BGZF blocks.
-const BATCH: usize = 4 << 20;
+/// Compressed bytes read per batch of BGZF blocks (a few blocks: 4 MiB up
+/// to 0.3.0). Each batch becomes a chunk of records, and the commands keep
+/// a few chunks per thread on their way, so this sets how much memory a
+/// walk over a BAM file takes: indexing a Hi-C BAM on 8 threads took 0.45
+/// GB with 4 MiB, 80 MB with this, and less time.
+const BATCH: usize = 128 << 10;
 
-/// Batches inflating at once, so that reading the file, inflating and
-/// decoding records overlap.
-const IN_FLIGHT: usize = 4;
+/// Batches inflating at once per thread, so that reading the file,
+/// inflating and decoding records overlap and every thread has blocks to
+/// inflate.
+const IN_FLIGHT_PER_THREAD: usize = 8;
 
 /// The largest block BGZF allows, compressed or not.
 const MAX_BLOCK: usize = 1 << 16;
@@ -76,8 +81,13 @@ pub struct Reader<R: Read> {
     batch: usize,
     /// batches being inflated, oldest first
     inflating: VecDeque<mpsc::Receiver<Result<Inflated>>>,
+    /// how many may be ([`IN_FLIGHT_PER_THREAD`] per thread of the pool)
+    in_flight: usize,
     /// decompressed bytes not yet handed out (a record may span batches)
     pending: Vec<u8>,
+    /// whole records read but not yet handed out (by [`Reader::next_records`]),
+    /// before `pending`
+    carry: Vec<u8>,
     /// the compressed input is all read
     eof: bool,
     /// file offset of `raw[0]`: where the next batch's bytes start
@@ -415,6 +425,7 @@ impl<R: Read> Reader<R> {
             .thread_name(|i| format!("mmst-bgzf-{i}"))
             .build()
             .map_err(|e| Error::Format(format!("thread pool: {e}")))?;
+        let in_flight = IN_FLIGHT_PER_THREAD * pool.current_num_threads().max(1);
         let mut s = Self {
             r,
             pool,
@@ -422,7 +433,9 @@ impl<R: Read> Reader<R> {
             spare: Vec::new(),
             batch: BATCH,
             inflating: VecDeque::new(),
+            in_flight,
             pending: Vec::new(),
+            carry: Vec::new(),
             eof: false,
             raw_addr: 0,
             spans: VecDeque::new(),
@@ -630,10 +643,10 @@ impl<R: Read> Reader<R> {
     }
 
     /// The next chunk of whole records, or None at the end. While this
-    /// thread reads ahead, up to [`IN_FLIGHT`] batches inflate on the
+    /// thread reads ahead, up to [`IN_FLIGHT_PER_THREAD`] batches per thread inflate on the
     /// reader's own thread pool.
     pub fn next_chunk(&mut self) -> Result<Option<Chunk>> {
-        let c = self.next_whole()?;
+        let c = self.take_whole()?;
         if let Some(c) = &c {
             self.advance(c.0.len(), false);
         }
@@ -643,15 +656,92 @@ impl<R: Read> Reader<R> {
     /// [`next_chunk`](Reader::next_chunk) with the virtual offsets of the
     /// records (for indexing and region queries).
     pub fn next_placed(&mut self) -> Result<Option<Placed>> {
-        let Some(c) = self.next_whole()? else { return Ok(None) };
+        let Some(c) = self.take_whole()? else { return Ok(None) };
         let start = self.next_voff;
         let blocks = self.advance(c.0.len(), true);
         Ok(Some(Placed { chunk: c, start, end: self.next_voff, blocks }))
     }
 
+    /// The next chunk of up to `records` records, or fewer whose bases and
+    /// tag bytes reach `bases` (at least one record; counted as
+    /// [`crate::write::BASES_PER_CONTAINER`] says), or None at the end: a
+    /// chunk the size of a CRAM container, as samtools makes them (10,000
+    /// records, or 5,000,000 bases and tag bytes), whatever the blocks.
+    /// Records are copied out of the batches read.
+    pub fn next_records(&mut self, records: usize, bases: usize) -> Result<Option<Chunk>> {
+        let (records, bases) = (records.max(1), bases.max(1));
+        let mut out = Vec::new();
+        let (mut n, mut b) = (0usize, 0usize);
+        loop {
+            if self.carry.is_empty() {
+                match self.next_whole()? {
+                    Some(c) => self.carry = c.0,
+                    None => break,
+                }
+            }
+            // whole records from the front of `carry`, up to the limits
+            let mut at = 0;
+            while at + 4 <= self.carry.len() && n < records && b < bases {
+                let len = u32::from_le_bytes(self.carry[at..at + 4].try_into().expect("4 bytes")) as usize;
+                b += Self::seq_and_tags(self.carry.get(at + 4..at + 4 + len).unwrap_or(&[]));
+                at += 4 + len;
+                n += 1;
+            }
+            let at = at.min(self.carry.len());
+            if out.is_empty() && at == self.carry.len() {
+                out = std::mem::take(&mut self.carry);
+            } else {
+                out.extend_from_slice(&self.carry[..at]);
+                self.carry.drain(..at);
+            }
+            if n >= records || b >= bases {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        self.advance(out.len(), false);
+        Ok(Some(Chunk(out)))
+    }
+
+    /// What a record counts towards a CRAM container's 5,000,000 as samtools
+    /// (htslib 1.20) counts it, found from where samtools cuts containers:
+    /// the bases, SEQ's length or the CIGAR's query length (M, I, S, = and
+    /// X) when SEQ is `*`, plus the bytes of the tags, of a record without
+    /// its length; 0 if it is short. (A CIGAR kept in a `CG` tag counts as
+    /// the tag's bytes here, where htslib has moved it to the CIGAR.)
+    fn seq_and_tags(r: &[u8]) -> usize {
+        if r.len() < 32 {
+            return 0;
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]) as usize;
+        let (l_name, n_cigar) = (r[8] as usize, u16_at(12));
+        let l_seq = i32::from_le_bytes(r[16..20].try_into().expect("4 bytes")).max(0) as usize;
+        let cigar = r.get(32 + l_name..32 + l_name + 4 * n_cigar).unwrap_or(&[]);
+        let qlen: usize = cigar
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&o| u32::from_le_bytes(o))
+            .filter(|o| matches!(o & 15, 0 | 1 | 4 | 7 | 8))
+            .map(|o| (o >> 4) as usize)
+            .sum();
+        let core = 32 + l_name + 4 * n_cigar + l_seq.div_ceil(2) + l_seq;
+        l_seq.max(qlen) + r.len().saturating_sub(core)
+    }
+
+    /// Records left by [`Reader::next_records`], else the next whole chunk.
+    fn take_whole(&mut self) -> Result<Option<Chunk>> {
+        if !self.carry.is_empty() {
+            return Ok(Some(Chunk(std::mem::take(&mut self.carry))));
+        }
+        self.next_whole()
+    }
+
     fn next_whole(&mut self) -> Result<Option<Chunk>> {
         loop {
-            while !self.eof && self.inflating.len() < IN_FLIGHT {
+            while !self.eof && self.inflating.len() < self.in_flight {
                 let Some((raw, blocks)) = self.read_batch()? else { break };
                 let (tx, rx) = mpsc::sync_channel(1);
                 self.pool.spawn(move || {
@@ -693,13 +783,19 @@ impl<R: Read> Reader<R> {
                 scanned = scanned.into_iter().filter(|&(s, _)| s >= k).map(|(s, e)| (s - k, e - k)).collect();
                 self.skip -= k;
             }
-            if self.spare.len() < IN_FLIGHT {
+            if self.spare.len() < self.in_flight {
                 self.spare.push(raw);
             }
-            // a record may have begun in the batch before
+            // a record may have begun in the batch before; one longer than a
+            // batch grows in `pending`, so its bytes are copied about once
+            // (they were copied again for every batch it spans, up to 0.3.0)
             let shift = self.pending.len();
             let mut buf = if self.pending.is_empty() {
                 plain
+            } else if self.pending.len() >= plain.len() {
+                let mut b = std::mem::take(&mut self.pending);
+                b.extend_from_slice(&plain);
+                b
             } else {
                 let mut b = Vec::with_capacity(self.pending.len() + plain.len());
                 b.extend_from_slice(&self.pending);
@@ -740,6 +836,7 @@ impl<R: Read + std::io::Seek> Reader<R> {
         // batches still inflating are dropped with their channels
         self.inflating.clear();
         self.pending.clear();
+        self.carry.clear();
         self.eof = false;
         self.stopped = false;
         self.spans.clear();

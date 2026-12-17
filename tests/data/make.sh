@@ -15,6 +15,10 @@ samtools idxstats $d/v30.cram > $d/expected.idxstats
 samtools fastq --reference $d/ref.fa $d/v30.cram 2>/dev/null > $d/expected.fq
 samtools index $d/v30.cram
 samtools view -T $d/ref.fa --no-PG $d/v30.cram chrA:2000-2600 > $d/expected.region.sam
+# regions as htslib reads them: unplaced reads, unknown and invalid regions (warned about and
+# skipped), {NAME}, NAME:-END, NAME:START, commas
+samtools view -T $d/ref.fa --no-PG $d/v30.cram '*' zz 'chrA:200-100' 'chrA:0-100' 'chrB:1-500' \
+  'chrA:1,000-1,200' 'chrA:-100' '{chrA}:5900-6000' 'chrA:5950' 'chrA:x-y' 'chrA:1-1' > $d/expected.regions.sam
 printf 'chrA\t0\t3000\nchrA\t3000\t6000\nchrB\t0\t4000\n' > $d/windows.bed
 samtools bedcov -j $d/windows.bed $d/v30.cram > $d/expected.bedcov
 rm $d/md.bam

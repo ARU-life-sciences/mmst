@@ -17,8 +17,8 @@ mmst needs Rust 1.91 or later. Binaries for Linux (x86_64) and macOS are on the 
 
 | Command | Output, as samtools gives it |
 |---|---|
-| `mmst view FILE [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N] [-c]` | SAM (`samtools view`); regions (`chr`, `chr:from-to`, `*`) through `FILE.cram.crai`, or `FILE.bam.bai` or `.csi`; `-c` counts |
-| `mmst view FILE -o OUT.cram -T REF.fa [--write-index] [-l 5] [--cram-version 3.0]` | CRAM 3.1 (`samtools view -C`; 3.0 on request), from CRAM, BAM or SAM |
+| `mmst view FILE [REGION...] [-T REF.fa] [-h\|-H] [-f/-F FLAGS] [-q MAPQ] [-n N] [-c]` | SAM (`samtools view`); regions in htslib's syntax (`chr`, `chr:from-to`, `{name}:from-to`, `*`, `.`) through `FILE.cram.crai`, or `FILE.bam.bai` or `.csi`, an invalid one skipped with samtools' warning; `-c` counts |
+| `mmst view FILE [REGION...] -o OUT.cram -T REF.fa [--write-index] [-l 5] [--cram-version 3.0]` | CRAM 3.1 (`samtools view -C`; 3.0 on request), from CRAM, BAM or SAM, in containers of 10,000 records or 5 Mb of bases as samtools' (a whole CRAM keeps its containers); regions through the input's index |
 | `mmst view FILE [REGION...] -o OUT.bam [-T REF.fa] [-l 7\|-1\|-u] [-b] [-O bam] [--write-index]` | BAM (`samtools view -b`), from CRAM, BAM or SAM: samtools' records and blocks, compressed on all threads, with the `.csi` (or `.bai`, `-o OUT.bam##idx##OUT.bam.bai`) samtools writes with `--write-index`; `-b` or `-u` alone write to standard output |
 | `mmst index FILE.cram [-o OUT.crai]` | `samtools index` |
 | `mmst index FILE.bam [-c] [-m 14] [-o OUT]` | `samtools index`: `.bai`, or `.csi` with `-c` |
@@ -74,7 +74,7 @@ The library also provides:
 - **`stats`:** flagstat, idxstats, window depth and FASTQ.
 - **`bgzf`:** BGZF compression in independent blocks, for compressing output on many threads.
 - **`open`, `Source`:** CRAM, BAM and SAM readers behind one trait; the walkers and commands take any of them.
-- **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container; `convert` does a whole file.
+- **`write`:** CRAM 3.1 and 3.0 writing, encoding containers on any thread; `Encoder` learns each block's codecs from the first container; `stream` writes records given in order (a `Feed` cuts them into containers and they are encoded on a pool of their own), and `convert` does a whole file, a container per chunk of the input (`Source::next_chunk_of`).
 - **`index::build`:** the `.crai` of a CRAM file.
 - **`hts_index`:** `.bai`, `.csi` and `.tbi`: reading, writing and queries, and `Builder`, htslib's index builder, fed records in file order (by `hts_index::build_bam` for a BAM file, or by a writer as it writes); BAM region queries on all threads.
 - **`tabix`:** tabix's presets and line parsing, indexing BGZF-compressed text, and queries.
@@ -106,7 +106,7 @@ Reading is pure Rust: zflate (a port of libdeflate) for BGZF and CRAM gzip block
 - **Indexes and BAM regions:** the `.bai` is samtools' byte for byte, and the `.csi` and `.tbi` are the same once inflated (mmst compresses them with libdeflate, htslib with zlib). Generated BAMs (`dev/index/gen.py`: reads across bin boundaries from 16 kb to 64 Mb, a 600 Mb sequence, `*` CIGARs, placed unmapped mates, reads without a reference, a 70,001-operation CIGAR kept in a CG tag, empty and unsorted files), also rewritten into BGZF blocks of one record, of a few bytes, and with empty blocks between: 20 BAM files, 100 index builds and 683 `view` calls over 20,045 regions, none differing (`dev/index/compare.sh`). A whole sorted Hi-C BAM (70 GB): both indexes; 150 random regions (1 bp to 2 Mb) one at a time, and the first 100,000 records of `*` and `.`; and `view -c -F 0x904 -q 10` over 155 more regions with `*` and `.` among them (656,262,235 records), and `view -c` over 50 through the `.csi`. A raw HiFi BAM (9 GB, no references): both indexes, `*` and `.`.
 - **tabix:** generated VCF (END tags, symbolic alleles, `##contig` lengths), BED, GFF3, SAM, a table read with `-s -b -e -S -c -0`, CRLF lines, positions past 2^29 and files tabix refuses (`dev/index/tabix_compare.sh`): 19 files and 574 query calls over 4,333 regions, none differing. An Ensembl GFF3 (*Bombus terrestris*, 620,863 lines): both indexes, and 304 regions (749,229 lines) one at a time and together with `-h`, `-l`, `-R` and `-H`.
 - **BAM written by mmst** (`view -o OUT.bam`, `-b`, `-u`, `-1`): inflated, the same bytes as `samtools view -b --no-PG`, on 18 inputs with 0 differing: the test data (as CRAM 3.0 and 3.1 in each profile, BAM, and SAM edge cases from `tests/data/edge.py`: every tag type and B subtype, the tags htslib takes beyond the spec, CIGARs of more than 65,535 operations, a read of 300,000 bases, a header padded with NULs), a whole ToL Hi-C CRAM (9.2 GB of BAM), a whole PacBio CRAM (28.8 GB), a whole raw HiFi BAM (8.9 GB), mmat's three CRAMs in query order, and SAM and gzipped SAM made from one of them; also regions, `-n`, `-f`/`-F`/`-q` and `-H`. At the default level the compressed files of the real data were the same bytes too (a small header block of the test data has differed, compressed by another libdeflate version), and files are the same for any number of threads. samtools `quickcheck` passes, and samtools and mmst read the files back as the input. **With `--write-index`** (`dev/index/write_index.sh`, `real-write-index.sh`), the BAM and its `.csi` or `.bai` are samtools view --write-index's: generated edge cases at three levels with both index names, on 1 and 4 threads, and regions written as BAM; whole Hi-C CRAM, raw HiFi BAM, a PacBio CRAM's chromosome and regions of a 70 GB Hi-C BAM, all 7 the same bytes as samtools' and equal to `samtools index` of the file; unsorted input stops in both.
-- **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads.
+- **CRAM written by mmst:** samtools decodes it exactly as the input decodes, as CRAM 3.1 and 3.0: the test data, ToL Hi-C and PacBio subsets (including multi-reference slices and reads without bases), raw HiFi records, and whole ToL Hi-C and PacBio CRAMs. Output is the same for any number of threads. A whole raw HiFi BAM (9 GB) written as CRAM decodes as samtools' CRAM of it does (unmapped reads' MAPQ, 255 in the BAM, is not stored in CRAM and reads back as 0 from both). **Regions written to CRAM** (`dev/bam-memory/whole.sh`) are samtools' records: two regions out of order of a Hi-C CRAM, a PacBio CRAM's chromosome, and regions of a PacBio BAM with `-F 0x900 -q 5` and a name it lacks, as well as the regions of `tests/regress.rs` (RG-01: invalid regions, `*`, `.`, `{name}`, `chr:-TO`). Containers end where samtools ends them (the PacBio chromosome, 40,000 raw HiFi reads from BAM, reads with 10 kB tags, records without SEQ), so the `--write-index` `.crai` lists the containers samtools' does, and equals `samtools index` of the file where samtools indexes it (it refuses a file whose regions run out of order; `view --write-index` indexes those in both).
 - **hts-specs test files** (github.com/samtools/hts-specs, made to break decoders): 651 of 801 `view`, `flagstat` and `fastq` runs give samtools' output; the rest are lzma (unsupported), input samtools only warns about (mmst stops) or that mmst need not decode, and two deliberate differences, listed in `dev/hts-specs/README.md`. All 197 codec test streams decode exactly. mmst's CRAMs of these files pass jkbonfield's samval, or draw the same codes as samtools' own CRAMs of them.
 
 ## Speed
@@ -145,7 +145,7 @@ Writing BAM (`view -b`, samtools `view -b`), whole ToL files, 8 threads, into a 
 | `-1` (30.19 GB) | 204 s | 227 s |
 | `-u` (144.7 GB) | 159 s | 154 s |
 
-The memory is from a second run, with fewer batches in flight than the first (as released); on busier nodes it took 0.67 to 0.80 of samtools' time at the default level. mmst's memory is that of reading the input: `view` to SAM takes as much on the PacBio CRAM (5.4 GB, against a 1.9 Gb reference), and more on the HiFi BAM (2.7 GB). `-1` writes files 5 to 13% bigger in 37 to 63% of the time. On BAM input mmst's `-u` is slower than samtools' (one run each).
+The memory is from a second run, with fewer batches in flight than the first (as released); on busier nodes it took 0.67 to 0.80 of samtools' time at the default level. mmst's memory is that of reading the input: `view` to SAM takes as much on the PacBio CRAM (5.4 GB, against a 1.9 Gb reference). On BAM input these are 0.3.0's figures; since BM-01 the reader holds far less: writing the HiFi BAM as BAM took 216 MB against 0.3.0's 1.34 GB (129 s against 119 s, samtools 152 s; single runs to a file on a busy node), and SAM from a 457 MB slice of a Hi-C BAM 133 MB against 1.28 GB. `-1` writes files 5 to 13% bigger in 37 to 63% of the time. On BAM input mmst's `-u` is slower than samtools' (one run each).
 
 CRAMs in query order, written by mmat (multi-reference slices throughout), `view` to SAM, 6 threads:
 
@@ -157,24 +157,26 @@ CRAMs in query order, written by mmat (multi-reference slices throughout), `view
 
 0.2.6 took 807 s on the first: it reloaded whole chromosomes for nearly every read.
 
-Indexing a BAM, the same threads for each tool (samtools 1.20; each samtools run came first, so its file was less cached):
+Indexing a BAM, the same threads for each tool (samtools 1.20 built natively; single runs on busy job nodes, the HiFi BAM's the median of two; each samtools run came first, so its file was less cached):
 
-| | mmst | samtools |
-|---|---|---|
-| `index`, sorted Hi-C BAM (70 GB), 4 threads | 150 s, 0.85 GB memory | 196 s, 62 MB |
-| `index -c`, the same | 153 s, 0.96 GB | 174 s, 62 MB |
-| `index`, raw HiFi BAM (9 GB), 8 threads | 9.4 s, 0.60 GB | 12.7 s, 38 MB |
+| | mmst | 0.3.0 | samtools |
+|---|---|---|---|
+| `index`, sorted Hi-C BAM (70 GB), 4 threads | 114 s, 116 MB memory | 103 s, 0.90 GB | 128 s, 60 MB |
+| `index -c`, the same | 144 s, 130 MB | 143 s, 0.50 GB | 130 s, 56 MB |
+| `index`, raw HiFi BAM (9 GB), 8 threads | 13.3 s, 0.18 GB | 11.6 s, 0.61 GB | 16.1 s, 6 MB |
 
-mmst's memory is that of its BAM reader, which keeps several batches of blocks inflating and parsing at once; `flagstat` uses as much.
+Up to 0.3.0 mmst's BAM reader inflated 4 MB batches of blocks and handed each on whole, 12 to 14 MB of records, and commands keep a few per thread in flight; it now reads batches of 128 KB (BM-01). On busy nodes that took 3 to 20% more time than 0.3.0's batches on cached files, and 5 to 30% on a cold `flagstat` of the 70 GB BAM (100 to 131 s against 91 to 106 s, four runs); on a quiet machine, less. Fewer batches in flight, or bigger ones, were no faster; 32 per thread rather than 8 recovered about half the time with 2.5 times the memory.
 
-BAM `flagstat`, 8 threads, files cached (the median of two runs):
+BAM `flagstat` and `fastq` (to `/dev/null`), 8 threads, files cached, the median of six runs alternating with 0.3.0 (samtools three) on a busy job node (`dev/bam-time.sh`; load 130 to 150):
 
-| | mmst | samtools |
-|---|---|---|
-| raw HiFi BAM (9 GB; 41 GB inflated) | 16 s | 12 s |
-| Hi-C BAM, the first 10 GB (43 GB inflated) | 19 s | 19 s |
+| | mmst | 0.3.0 | samtools |
+|---|---|---|---|
+| `flagstat`, raw HiFi BAM (9 GB; 41 GB inflated) | 12.8 s, 165 MB | 11.4 s, 0.66 GB | 16.7 s, 6 MB |
+| `flagstat`, Hi-C BAM, two chromosomes (about 12 GB) | 18.6 s, 117 MB | 16.7 s, 0.62 GB | 21.4 s, 6 MB |
+| `fastq`, the HiFi BAM | 35.9 s, 356 MB | 43.4 s, 3.47 GB | 116 s, 7 MB |
+| `fastq`, the Hi-C BAM | 35.6 s, 190 MB | 36.6 s, 1.94 GB | 124 s, 6 MB |
 
-mmst uses about 40% more CPU time than samtools, mostly in inflating (zlib-rs, pure Rust; samtools uses libdeflate). On Hi-C, with many more records, samtools keeps fewer of its 8 threads busy (4.7 on average, against 6 on HiFi), which evens that out. 0.2.1 took 1.9 times samtools' time on the HiFi BAM and 2.8 times on Hi-C. These are 0.2.2's times; since then BGZF blocks are inflated with zflate, which takes `flagstat` 28% less time on a HiFi BAM and 13% less on Hi-C (7 threads, against 0.2.2's inflating).
+The three tools' outputs were the same bytes. mmst's `flagstat` used about the same CPU time as samtools' on HiFi and a tenth more on Hi-C. 0.2.1 took 1.9 times samtools' time on the HiFi BAM and 2.8 times on Hi-C; 0.2.3 inflated with zflate rather than zlib-rs, 28% and 13% less time.
 
 samtools decodes both mmst files identically to the originals. mmst uses about a third more CPU time than samtools on Hi-C, and about the same on PacBio.
 

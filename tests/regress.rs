@@ -619,51 +619,198 @@ fn bw04_padded_bam_header_written_back_as_it_was() {
 }
 
 /// WC-01 (found adding BAM region queries, 2026-12-16): `view FILE REGION -o OUT.cram` (or -C)
-/// ignored the regions and wrote every record to the CRAM. Until regions can be written to CRAM
-/// it is an error, before any output file is made; as BAM or SAM the regions apply.
+/// ignored the regions and wrote every record to the CRAM (0.2.7); 0.3.0 refused. Now the CRAM
+/// holds the regions' records, as samtools writes them, from BAM (through the .bai) and CRAM
+/// (through the .crai): the same for any number of threads, with --write-index's .crai the one
+/// `mmst index` makes of it, to a file named anything with -C and to standard output with -O cram.
 #[test]
-fn wc01_regions_are_not_silently_dropped_when_writing_cram() {
+fn wc01_regions_written_to_cram_hold_the_regions_records() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("wc01");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/index");
-    for f in ["edge.bam", "edge.bam.bai"] {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for f in ["expected.bam", "v30.cram", "v30.cram.crai"] {
         std::fs::copy(data.join(f), dir.join(f)).unwrap();
     }
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let fa = data.join("ref.fa").to_str().unwrap().to_string();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
             .args(args)
             .env("MM_NO_PROVENANCE", "1")
             .env("MM_LOG", "quiet")
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
     };
-    let input = dir.join("edge.bam");
-    let input = input.to_str().unwrap();
-    let (cram, named) = (dir.join("out.cram"), dir.join("out.x"));
-    for args in [
-        vec!["view", input, "c1:1-20000", "-o", cram.to_str().unwrap()],
-        vec!["view", input, "c1", "c2", "-C", "-o", named.to_str().unwrap()],
-        vec!["view", input, "c1", "-O", "cram"],
-    ] {
-        let out = run(&args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && err.contains("does not write regions to CRAM"), "{args:?}: {err}");
-        assert!(out.stdout.is_empty(), "{args:?}: wrote to standard output");
+    run(&["index", &p("expected.bam")]);
+    let sam = |f: &str| String::from_utf8(run(&["view", f, "-T", &fa])).unwrap();
+    // samtools view -T ref.fa --no-PG v30.cram chrA:2000-2600 (tests/data/make.sh)
+    let region = std::fs::read_to_string(data.join("expected.region.sam")).unwrap();
+    for input in ["expected.bam", "v30.cram"] {
+        let (one, four) = (p(&format!("{input}.1.cram")), p(&format!("{input}.4.cram")));
+        run(&["view", &p(input), "chrA:2000-2600", "-T", &fa, "-o", &one, "-j", "1", "--write-index"]);
+        run(&["view", &p(input), "chrA:2000-2600", "-T", &fa, "-o", &four, "-j", "4"]);
+        assert_eq!(sam(&one), region, "{input}");
+        assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&four).unwrap(), "{input}: -j 1 and -j 4 differ");
+        run(&["index", &four]);
+        assert_eq!(std::fs::read(format!("{one}.crai")).unwrap(), std::fs::read(format!("{four}.crai")).unwrap(), "{input}");
+        let named = p(&format!("{input}.x"));
+        run(&["view", &p(input), "chrA:2000-2600", "-T", &fa, "-C", "-o", &named]);
+        assert_eq!(sam(&named), region, "{input} -C");
+        let piped = run(&["view", &p(input), "chrA:2000-2600", "-T", &fa, "-O", "cram"]);
+        std::fs::write(p("piped.cram"), piped).unwrap();
+        assert_eq!(sam(&p("piped.cram")), region, "{input} -O cram");
     }
-    assert!(!cram.exists() && !named.exists());
-    // as BAM, only the region's records
-    let bam = dir.join("out.bam");
-    assert!(run(&["view", input, "c1:1-20000", "-o", bam.to_str().unwrap()]).status.success());
-    let n = |args: &[&str]| String::from_utf8(run(args).stdout).unwrap().trim().parse::<u64>().unwrap();
-    let in_region = n(&["view", "-c", input, "c1:1-20000"]);
-    assert!(in_region > 0 && in_region < n(&["view", "-c", input]));
-    assert_eq!(n(&["view", "-c", bam.to_str().unwrap()]), in_region);
+}
+
+/// RG-01 (found writing regions to CRAM, 2026-12-17): regions of a CRAM file were parsed by a
+/// parser of mmst's own, so an unknown or invalid region stopped mmst with an error (samtools
+/// warns and carries on), and htslib's `{NAME}`, `NAME:-END` and `.` were not understood; BAM
+/// used htslib's parser already. Now CRAM reads them as samtools does, for SAM, -c, BAM and CRAM
+/// output alike.
+#[test]
+fn rg01_cram_regions_are_read_as_samtools_reads_them() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rg01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let (cram, fa) = (data.join("v30.cram"), data.join("ref.fa"));
+    let (cram, fa) = (cram.to_str().unwrap(), fa.to_str().unwrap());
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(args)
+            .env("MM_NO_PROVENANCE", "1")
+            .env("MM_LOG", "quiet")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    // samtools view -T ref.fa --no-PG v30.cram REGIONS (tests/data/make.sh)
+    let regions = [
+        "*", "zz", "chrA:200-100", "chrA:0-100", "chrB:1-500", "chrA:1,000-1,200", "chrA:-100", "{chrA}:5900-6000",
+        "chrA:5950", "chrA:x-y", "chrA:1-1",
+    ];
+    let want = std::fs::read_to_string(data.join("expected.regions.sam")).unwrap();
+    let with = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = ["view", cram, "-T", fa].iter().map(|s| s.to_string()).collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v.extend(regions.iter().map(|s| s.to_string()));
+        v
+    };
+    let args = with(&[]);
+    let (got, err) = run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(got, want);
+    // the three samtools warns about, and nothing else
+    for bad in ["\"zz\"", "\"chrA:200-100\"", "\"chrA:x-y\""] {
+        assert!(err.contains(&format!("region {bad} specifies an invalid region or unknown reference")), "{err}");
+    }
+    assert_eq!(err.lines().count(), 3, "{err}");
+    let args = with(&["-c"]);
+    let (count, _) = run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(count.trim(), want.lines().count().to_string());
+    for out in ["out.bam", "out.cram"] {
+        let o = dir.join(out).to_str().unwrap().to_string();
+        let args = with(&["-o", &o]);
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(run(&["view", &o, "-T", fa]).0, want, "{out}");
+    }
+    // '.': every record (samtools view -T ref.fa --no-PG -h v30.cram, less the header)
+    let all = std::fs::read_to_string(data.join("expected.sam")).unwrap();
+    let body: String = all.split_inclusive('\n').filter(|l| !l.starts_with('@')).collect();
+    assert_eq!(run(&["view", cram, "-T", fa, "."]).0, body);
+}
+
+/// CRAM written from BAM goes in containers of up to 10,000 records or 5,000,000 bases and
+/// tag bytes, as samtools' (htslib's SEQS_PER_SLICE and BASES_PER_SLICE): regions and `-n`
+/// (through `write::stream`) and the whole file (the BAM reader's `next_records`; up to 0.3.0
+/// a container held a few MB of the BAM file, and with BM-01's small chunks it would hold a
+/// few hundred KB), whatever the number of threads. As samtools 1.20 counts them: tags count
+/// their bytes (it cuts reads of 100 bases with a 10,000-byte tag at 495), and a record without
+/// SEQ its CIGAR's query length (28 of 28 containers of a PacBio CRAM's region agreed).
+#[test]
+fn cram_containers_hold_10000_records_or_5_million_bases() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("region_containers");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let fa = data.join("ref.fa").to_str().unwrap().to_string();
+    let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+            .args(args)
+            .env("MM_NO_PROVENANCE", "1")
+            .env("MM_LOG", "quiet")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let containers = |path: &str| -> Vec<i32> {
+        let mut r = mmst::open_cram(path).unwrap();
+        let mut v = Vec::new();
+        while let Some(c) = r.next_container().unwrap() {
+            v.push(c.n_records);
+        }
+        v
+    };
+    // on chrA (6,000 bases long): 25,000 reads of 50 bases; 6,000 of 1,000 bases; 600 of 100
+    // bases with a tag of 10,004 bytes (100 + 10,004 = 10,104 a read: 495 reach 5,000,000); and
+    // 6,000 secondary alignments of 1,000M without SEQ
+    let cases = [
+        ("short", 25_000, 50, 0, false, vec![10_000, 10_000, 5_000]),
+        ("long", 6_000, 1_000, 0, false, vec![5_000, 1_000]),
+        ("tags", 600, 100, 10_000, false, vec![495, 105]),
+        ("noseq", 6_000, 1_000, 0, true, vec![5_000, 1_000]),
+    ];
+    for (name, n, len, tag, noseq, want) in cases {
+        let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chrA\tLN:6000\n@SQ\tSN:chrB\tLN:4000\n");
+        let (seq, qual): (String, String) =
+            if noseq { ("*".into(), "*".into()) } else { ("ACGT".chars().cycle().take(len).collect(), "I".repeat(len)) };
+        let flag = if noseq { 256 } else { 0 };
+        let tag = if tag > 0 { format!("\tXZ:Z:{}", "ACGTTGCA".chars().cycle().take(tag).collect::<String>()) } else { String::new() };
+        for i in 0..n {
+            let pos = 1 + i * (6000 - len) / n;
+            sam.push_str(&format!("r{i}\t{flag}\tchrA\t{pos}\t60\t{len}M\t*\t0\t0\t{seq}\t{qual}{tag}\n"));
+        }
+        std::fs::write(p(&format!("{name}.sam")), sam).unwrap();
+        run(&["view", &p(&format!("{name}.sam")), "-o", &p(&format!("{name}.bam"))]);
+        run(&["index", &p(&format!("{name}.bam"))]);
+        let bam = p(&format!("{name}.bam"));
+        let out = p(&format!("{name}.cram"));
+        run(&["view", &bam, "chrA", "-T", &fa, "-o", &out]);
+        // the last container is the empty one that ends the file
+        let want = [want, vec![0]].concat();
+        assert_eq!(containers(&out), want, "{name}: region");
+        let four = p(&format!("{name}.4.cram"));
+        run(&["view", &bam, "-T", &fa, "-o", &four, "-j", "4"]);
+        assert_eq!(containers(&four), want, "{name}: whole file");
+        if name != "short" {
+            // (slow in debug builds; the short reads cover threads and -n)
+            continue;
+        }
+        let one = p(&format!("{name}.1.cram"));
+        run(&["view", &bam, "-T", &fa, "-o", &one, "-j", "1"]);
+        assert_eq!(std::fs::read(&one).unwrap(), std::fs::read(&four).unwrap(), "{name}: -j 1 and -j 4 differ");
+        let first = p(&format!("{name}.n.cram"));
+        run(&["view", &bam, "-T", &fa, "-o", &first, "-n", "12000"]);
+        let mut cut = Vec::new();
+        let mut left = 12_000;
+        for &k in &want[..want.len() - 1] {
+            if left > 0 {
+                cut.push(k.min(left));
+                left -= k.min(left);
+            }
+        }
+        assert_eq!(containers(&first), [cut, vec![0]].concat(), "{name}: -n 12000");
+    }
 }
 
 /// BW-05 (found writing an indexed BAM of a whole Hi-C CRAM, 2026-12-16): the BAM writer sends
-/// its blocks to the compression threads 32 at a time. A record that filled the 32nd block
-/// exactly (or ran over blocks) sent them before its placement was noted, and the writer thread
+/// its blocks to the compression threads a job at a time (32 blocks then, 8 since BM-01). A
+/// record that filled a job's last block exactly (or ran over blocks) sent the job before its
+/// placement was noted, and the writer thread
 /// dropped the address of the block it began in; placing it then panicked ("index out of
 /// bounds"), so `view --write-index` failed on large BAMs. Here every record is 1,020 bytes in
 /// BAM, 64 to a block, so every block ends at a record's end: the index must be the one
@@ -719,4 +866,49 @@ fn bw05_records_that_fill_the_last_block_of_a_job_are_placed() {
             assert!(p.start == placed[i - 1].stop && p.start > first, "record {i}");
         }
     }
+}
+
+/// BM-01 (0.3.0's numbers, after cdet's report of BAM memory; fixed 2026-12-17): the BAM reader
+/// made a chunk of records of every 4 MiB of the compressed file (about 12 MB of records), and
+/// the commands keep a few chunks per thread on their way, so a walk over a BAM file took
+/// hundreds of MB: `mmst index` 0.85 GB on a 70 GB Hi-C BAM on 4 threads (samtools 62 MB),
+/// `view -b` 1.3 GB on a HiFi BAM. Batches are now 128 KiB, a few blocks.
+#[test]
+fn bm01_bam_chunks_are_a_few_blocks_not_4_mib() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bm01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 20,000 reads of random bases and qualities: about 3 MB of BAM, 6 MB of records
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut sam = String::from("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chrA\tLN:6000\n");
+    for i in 0..20_000 {
+        let seq: String = (0..150).map(|_| b"ACGT"[(next() % 4) as usize] as char).collect();
+        let qual: String = (0..150).map(|_| (b'!' + (next() % 42) as u8) as char).collect();
+        sam.push_str(&format!("r{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq}\t{qual}\n"));
+    }
+    let (sam_path, bam) = (dir.join("x.sam"), dir.join("x.bam"));
+    std::fs::write(&sam_path, sam).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mmst"))
+        .args(["view", sam_path.to_str().unwrap(), "-o", bam.to_str().unwrap()])
+        .env("MM_NO_PROVENANCE", "1")
+        .env("MM_LOG", "quiet")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::metadata(&bam).unwrap().len() > 2_000_000);
+    let mut r = mmst::bam::Reader::new(std::fs::File::open(&bam).unwrap()).unwrap();
+    let (mut chunks, mut largest, mut records) = (0, 0, 0);
+    while let Some(p) = r.next_placed().unwrap() {
+        chunks += 1;
+        largest = largest.max(p.chunk.0.len());
+        records += p.records().count();
+    }
+    assert_eq!(records, 20_000);
+    assert!(chunks >= 10 && largest <= 1 << 20, "{chunks} chunks, the largest {largest} bytes");
 }

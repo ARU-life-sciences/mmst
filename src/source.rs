@@ -19,6 +19,17 @@ pub trait Source: Send {
     /// Decodes a chunk's records into `out` (appending).
     fn decode(chunk: &Self::Chunk, want: &Want, ctx: &Context, out: &mut Records) -> Result<()>;
 
+    /// The next chunk, of up to `records` records or `bases` bases where
+    /// the format lets the reader cut it so, for a writer that makes a CRAM
+    /// container of each chunk ([`crate::write::convert_with`]): BAM is cut
+    /// so ([`crate::bam::Reader::next_records`]); CRAM gives its containers
+    /// and SAM its chunks of lines, as [`next_chunk`](Source::next_chunk)
+    /// (the default).
+    fn next_chunk_of(&mut self, want: &Want, records: usize, bases: usize) -> Result<Option<Self::Chunk>> {
+        let _ = (records, bases);
+        self.next_chunk(want)
+    }
+
     /// The records one at a time, in file order, decoding what `want` asks
     /// for (on this thread; for speed see [`crate::par`]). Without a
     /// reference: for mapped reads' bases from CRAM use
@@ -123,6 +134,9 @@ impl<R: Read + Send> Source for crate::bam::Reader<R> {
     fn next_chunk(&mut self, _want: &Want) -> Result<Option<Self::Chunk>> {
         crate::bam::Reader::next_chunk(self)
     }
+    fn next_chunk_of(&mut self, _want: &Want, records: usize, bases: usize) -> Result<Option<Self::Chunk>> {
+        self.next_records(records, bases)
+    }
     fn decode(c: &Self::Chunk, want: &Want, ctx: &Context, out: &mut Records) -> Result<()> {
         crate::bam::decode_chunk(c, want, ctx, out)
     }
@@ -177,6 +191,12 @@ impl Source for AnyReader {
             AnyReader::Cram(r) => r.next_chunk(want)?.map(AnyChunk::Cram),
             AnyReader::Bam(r) => crate::bam::Reader::next_chunk(r)?.map(AnyChunk::Bam),
             AnyReader::Sam(r) => crate::sam::Reader::next_chunk(r)?.map(AnyChunk::Sam),
+        })
+    }
+    fn next_chunk_of(&mut self, want: &Want, records: usize, bases: usize) -> Result<Option<AnyChunk>> {
+        Ok(match self {
+            AnyReader::Bam(r) => r.next_records(records, bases)?.map(AnyChunk::Bam),
+            _ => self.next_chunk(want)?,
         })
     }
     fn decode(c: &AnyChunk, want: &Want, ctx: &Context, out: &mut Records) -> Result<()> {

@@ -115,10 +115,6 @@ fn main() {
                 _ => (out, None),
             };
             let format = if flag("-c") { Format::Sam } else { view_format(&given, out).unwrap_or_else(|e| die(&e)) };
-            // writing CRAM took every record whatever the regions, up to 0.2.7 (WC-01)
-            if format == Format::Cram && !regions.is_empty() {
-                die("mmst does not write regions to CRAM yet (it would write every record): write them as BAM (-o OUT.bam) or SAM");
-            }
             // as samtools: OUT.crai for CRAM, OUT.csi for BAM (a .bai when INDEX ends .bai)
             let write_index = match (flag("--write-index"), format, out) {
                 (false, ..) => None,
@@ -587,10 +583,13 @@ fn write_cram(file: &str, out: Option<&str>, o: &ViewOpts, prov: &mmio::Provenan
         None => (Box::new(BufWriter::with_capacity(4 << 20, std::io::stdout())), "standard output"),
     };
     step!("writing {out} (CRAM 3.{})", o.minor);
-    let (n, index) = if o.limit < u64::MAX {
-        convert_first(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec), o.limit)?
+    // the whole file: a container per chunk (BAM cut at 10,000 records or 5 Mb, as samtools
+    // cuts them; up to 0.3.0 a few MB of the file); regions and -n: containers of 10,000
+    // records or 5 Mb
+    let (n, index) = if o.regions.is_empty() {
+        mmst::write::convert_first(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec), o.limit)?
     } else {
-        mmst::write::convert_with(&mut r, &ctx, out_file, &wo, |rec| o.keep(rec))?
+        mmst::write::stream(out_file, &header, reference, &wo, |feed| region_records(file, &mut r, &ctx, o, feed))?
     };
     r.finish();
     wrote(n, out, o.out.is_some());
@@ -601,76 +600,41 @@ fn write_cram(file: &str, out: Option<&str>, o: &ViewOpts, prov: &mmio::Provenan
     Ok(())
 }
 
-/// `view -o OUT.cram -n N`: the first N records `keep` passes, in file order (CL-01; up to 0.2.4
-/// `-n` was ignored with `-o`). `convert_with` encodes containers before it knows how many records
-/// came before them, so this reads chunks in batches, decodes and filters each batch on all
-/// threads, takes records in order up to N, and encodes the containers they make on all threads.
-/// Containers are the input's, as `convert_with`'s, so the output is the same for any number
-/// of threads.
-fn convert_first<S: mmst::Source>(
-    input: &mut S,
-    ctx: &mmst::Context,
-    out: impl Write,
-    o: &mmst::write::Options,
-    keep: impl Fn(&mmst::Record) -> bool + Sync,
-    limit: u64,
-) -> mmst::Result<(u64, mmst::index::Crai)> {
-    use rayon::prelude::*;
-    let header = input.header().clone();
+/// `view FILE REGION... -o OUT.cram`: the records of the regions to `feed`, in order, through
+/// FILE's .bai/.csi or .crai, as SAM output gives them (regions one after another, -f/-F/-q, -n
+/// across regions). Up to 0.2.7 every record was written whatever the regions (WC-01); 0.3.0
+/// refused.
+fn region_records(file: &str, r: &mut Input, ctx: &mmst::Context, o: &ViewOpts, feed: &mut mmst::write::Feed) -> mmst::Result<()> {
     let want = Want::all();
-    let mut w = mmst::write::Writer::with_options(out, &header, o)?;
-    // the first container teaches the encoder which codecs suit each block
-    let mut enc = mmst::write::Encoder::new(*o);
-    let mut learned = false;
-    let mut n = 0u64;
-    let batch = 2 * rayon::current_num_threads();
-    let mut chunks = Vec::with_capacity(batch);
-    while n < limit {
-        chunks.clear();
-        while chunks.len() < batch {
-            match input.next_chunk(&want)? {
-                Some(c) => chunks.push(c),
-                None => break,
+    match &mut r.inner {
+        mmst::AnyReader::Bam(b) => {
+            let kept = |_: &mmst::bam::Chunk, recs: &mmst::Records| {
+                let v: Vec<mmst::Record> = recs.iter().filter(|r| o.keep(r)).cloned().collect();
+                let k = v.len() as u64;
+                Ok((v, k))
+            };
+            bam_regions(file, b, o, &want, ctx, kept, |v, k| feed.extend(v.into_iter().take(k as usize)))?;
+        }
+        mmst::AnyReader::Cram(c) => {
+            let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
+            let header = r.header.clone();
+            for region in cram_regions(o, &header) {
+                let mut go = true;
+                mmst::index::query(c, &crai, &region, &want, ctx, |recs| {
+                    let room = (o.limit - feed.records()) as usize;
+                    go = feed.extend(recs.into_iter().filter(|r| o.keep(r)).take(room));
+                    go && feed.records() < o.limit
+                })?;
+                if !go || feed.records() >= o.limit {
+                    break;
+                }
             }
         }
-        let last = chunks.len() < batch;
-        let groups = chunks
-            .par_iter()
-            .map(|c| {
-                let mut recs = mmst::Records::new();
-                S::decode(c, &want, ctx, &mut recs)?;
-                Ok(recs.iter().filter(|r| keep(r)).cloned().collect::<Vec<_>>())
-            })
-            .collect::<mmst::Result<Vec<_>>>()?;
-        let mut take = Vec::new();
-        for mut g in groups {
-            if n >= limit {
-                break;
-            }
-            g.truncate((limit - n).min(g.len() as u64) as usize);
-            n += g.len() as u64;
-            if !g.is_empty() {
-                take.push(g);
-            }
-        }
-        let mut rest = &take[..];
-        if !learned && let Some((first, more)) = take.split_first() {
-            w.write(enc.learn(first, &header, ctx.reference)?)?;
-            learned = true;
-            rest = more;
-        }
-        let encoded = rest
-            .par_iter()
-            .map(|g| enc.encode(g, &header, ctx.reference))
-            .collect::<mmst::Result<Vec<_>>>()?;
-        for e in encoded {
-            w.write(e)?;
-        }
-        if last {
-            break;
+        mmst::AnyReader::Sam(_) => {
+            return Err(usage_error("regions need an indexed BAM or CRAM file (FILE.bam.bai or .csi, FILE.cram.crai)".into()));
         }
     }
-    Ok((n, w.finish()?))
+    Ok(())
 }
 
 /// The run log's last step of a conversion: the records written, and the file's size.
@@ -839,10 +803,7 @@ fn write_bam(file: &str, out: Option<&str>, o: &ViewOpts, prov: &mmio::Provenanc
             mmst::AnyReader::Cram(cr) => {
                 let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
                 let (mut n, mut batch, mut res, mut placed) = (0u64, Batch::new(), Ok(()), Vec::new());
-                for reg in &o.regions {
-                    let Some(region) = mmst::index::Region::parse(reg, &header) else {
-                        return Err(usage_error(format!("unknown region {reg}")));
-                    };
+                for region in cram_regions(o, &header) {
                     mmst::index::query(cr, &crai, &region, &Want::all(), &ctx, |recs| {
                         batch.clear();
                         for rec in recs.iter().filter(|r| o.keep(r)).take((o.limit - n) as usize) {
@@ -991,7 +952,23 @@ impl mmst::Source for Input {
     }
     fn next_chunk(&mut self, want: &Want) -> mmst::Result<Option<Self::Chunk>> {
         let chunk = self.inner.next_chunk(want)?;
-        let at = match (&mut self.inner, &chunk) {
+        self.seen(&chunk)?;
+        Ok(chunk)
+    }
+    fn next_chunk_of(&mut self, want: &Want, records: usize, bases: usize) -> mmst::Result<Option<Self::Chunk>> {
+        let chunk = self.inner.next_chunk_of(want, records, bases)?;
+        self.seen(&chunk)?;
+        Ok(chunk)
+    }
+    fn decode(chunk: &Self::Chunk, want: &Want, ctx: &mmst::Context, out: &mut mmst::Records) -> mmst::Result<()> {
+        mmst::AnyReader::decode(chunk, want, ctx, out)
+    }
+}
+
+impl Input {
+    /// Progress through the file, after reading `chunk`.
+    fn seen(&mut self, chunk: &Option<mmst::source::AnyChunk>) -> mmst::Result<()> {
+        let at = match (&mut self.inner, chunk) {
             (mmst::AnyReader::Cram(r), _) => r.position()?,
             (mmst::AnyReader::Bam(r), _) => r.position()?,
             (mmst::AnyReader::Sam(_), Some(mmst::source::AnyChunk::Sam(c))) => self.at + c.lines.len() as u64,
@@ -999,10 +976,7 @@ impl mmst::Source for Input {
         };
         self.progress.add(at.saturating_sub(self.at));
         self.at = self.at.max(at);
-        Ok(chunk)
-    }
-    fn decode(chunk: &Self::Chunk, want: &Want, ctx: &mmst::Context, out: &mut mmst::Records) -> mmst::Result<()> {
-        mmst::AnyReader::decode(chunk, want, ctx, out)
+        Ok(())
     }
 }
 
@@ -1072,10 +1046,7 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
         };
         let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
         let mut n = 0u64;
-        for reg in &o.regions {
-            let Some(region) = mmst::index::Region::parse(reg, &header) else {
-                return Err(usage_error(format!("unknown region {reg}")));
-            };
+        for region in cram_regions(o, &header) {
             let mut out = Vec::new();
             let mut res = Ok(());
             mmst::index::query(r, &crai, &region, &want, &ctx, |recs| {
@@ -1131,6 +1102,38 @@ fn view(file: &str, o: &ViewOpts, prov: &mmio::Provenance) -> mmst::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         r => Ok(r?),
     }
+}
+
+/// The regions of `view FILE.cram REGION...`, as samtools reads them through the .crai: htslib's
+/// syntax (as for BAM), `*` for the reads without a position, and `.` for every record (each
+/// reference whole, then `*`: the file in order, when it is sorted); an invalid region or
+/// unknown reference is skipped with a warning. Up to 0.3.0 these stopped mmst with an error,
+/// and htslib's `{NAME}`, `NAME:-END` and `.` were not understood (RG-01).
+fn cram_regions(o: &ViewOpts, header: &mmst::SamHeader) -> Vec<mmst::index::Region> {
+    use mmst::index::Region;
+    let ids: std::collections::HashMap<&str, usize> =
+        header.refs.iter().enumerate().map(|(i, (n, _))| (n.as_str(), i)).collect();
+    let name2id = |s: &str| ids.get(s).copied();
+    let unplaced = Region { ref_id: -1, start: 0, end: i64::MAX };
+    let mut out = Vec::new();
+    for reg in &o.regions {
+        match reg.as_str() {
+            "*" => out.push(unplaced),
+            "." => {
+                out.extend((0..header.refs.len() as i32).map(|ref_id| Region { ref_id, start: 0, end: i64::MAX }));
+                out.push(unplaced);
+            }
+            // htslib's 0-based, end-exclusive interval is Region's 1-based, inclusive one
+            _ => match mmst::hts_index::parse_region(reg, &name2id) {
+                Ok((ref_id, beg, end)) => out.push(Region { ref_id, start: beg + 1, end }),
+                Err(why) => {
+                    let why = if why.is_empty() { String::new() } else { format!(" ({why})") };
+                    mmio::log::warn!("region \"{reg}\" specifies an invalid region or unknown reference{why}; continuing");
+                }
+            },
+        }
+    }
+    out
 }
 
 /// `view FILE.bam REGION...` through the file's .csi or .bai index, as samtools view: regions one
@@ -1238,10 +1241,7 @@ fn view_count(file: &str, o: &ViewOpts) -> mmst::Result<()> {
             mmst::AnyReader::Cram(c) => {
                 let crai = mmst::index::Crai::read(format!("{file}.crai"))?;
                 let mut n = 0u64;
-                for reg in &o.regions {
-                    let Some(region) = mmst::index::Region::parse(reg, &header) else {
-                        return Err(usage_error(format!("unknown region {reg}")));
-                    };
+                for region in cram_regions(o, &header) {
                     mmst::index::query(c, &crai, &region, &want, &ctx, |recs| {
                         n += recs.iter().filter(|r| o.keep(r)).count() as u64;
                         n < o.limit

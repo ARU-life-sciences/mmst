@@ -1127,19 +1127,220 @@ impl<W: Write> Writer<W> {
     }
 }
 
-/// Converts any input (CRAM, BAM or SAM: a [`crate::Source`]) to CRAM:
-/// chunks are decoded and encoded on rayon's pool, the encoder learns its
-/// codecs from the first chunk ([`Encoder`]), and containers are written in
-/// order. `ctx` gives the header, the reference (needed for mapped reads)
-/// and the name prefix; `keep` filters records. Returns how many records
-/// were written and the index ([`crate::index::Crai::write`] saves it as
-/// `OUT.cram.crai`). The output is the same for any number of threads.
+/// Records per container when [`stream`] cuts records into containers, unless
+/// [`BASES_PER_CONTAINER`] comes first: samtools' defaults (htslib's `SEQS_PER_SLICE` and
+/// `BASES_PER_SLICE`, one slice per container).
+pub const RECORDS_PER_CONTAINER: usize = 10_000;
+
+/// Bases and tag bytes per container when [`stream`] cuts records into containers, unless
+/// [`RECORDS_PER_CONTAINER`] comes first. As samtools 1.20 counts them (found from where it
+/// cuts containers: 28 of 28 PacBio containers, and reads with 10 kB tags): a record's bases
+/// are SEQ's length, or the CIGAR's query length (M, I, S, = and X) when SEQ is `*`, and its
+/// tags are their bytes in BAM's layout, an `RG:Z` tag included; records with large tags, or
+/// secondary alignments without SEQ, make containers of fewer records.
+pub const BASES_PER_CONTAINER: usize = 5_000_000;
+
+/// Takes records, in the order they are to be written, for [`stream`], and cuts them into
+/// containers of up to [`RECORDS_PER_CONTAINER`] records or [`BASES_PER_CONTAINER`] bases and
+/// tag bytes.
+pub struct Feed {
+    group: Vec<Record>,
+    bases: usize,
+    /// the bytes of each read group's `RG:Z` tag, which a record from CRAM holds as
+    /// `read_group` (htslib counts it among the tags)
+    rg: Vec<usize>,
+    groups: Vec<Vec<Record>>,
+    /// containers sent to the encoder at once (one per thread)
+    per_message: usize,
+    tx: Option<std::sync::mpsc::SyncSender<Vec<Vec<Record>>>>,
+    n: u64,
+}
+
+impl Feed {
+    /// Adds a record. False once writing has stopped, on an error [`stream`] returns: then give
+    /// no more.
+    pub fn push(&mut self, rec: Record) -> bool {
+        self.n += 1;
+        let rg = usize::try_from(rec.read_group).ok().and_then(|g| self.rg.get(g)).copied().unwrap_or(0);
+        let rg = if rg > 0 && Tags::new(&rec.aux).any(|t| &t.name == b"RG") { 0 } else { rg };
+        let qlen: usize = rec.cigar.iter().filter(|&&o| matches!(o & 15, 0 | 1 | 4 | 7 | 8)).map(|&o| (o >> 4) as usize).sum();
+        self.bases += rec.seq.len().max(qlen) + rec.aux.len() + rg;
+        self.group.push(rec);
+        if self.group.len() >= RECORDS_PER_CONTAINER || self.bases >= BASES_PER_CONTAINER {
+            self.groups.push(std::mem::take(&mut self.group));
+            self.bases = 0;
+            if self.groups.len() >= self.per_message {
+                return self.send();
+            }
+        }
+        true
+    }
+
+    /// Adds records in order (see [`push`](Feed::push)).
+    pub fn extend(&mut self, recs: impl IntoIterator<Item = Record>) -> bool {
+        recs.into_iter().all(|r| self.push(r))
+    }
+
+    /// The records taken so far.
+    pub fn records(&self) -> u64 {
+        self.n
+    }
+
+    /// Adds the records of `input` that `keep` passes, in file order, until `limit` are taken
+    /// in all: chunks are decoded on rayon's pool, a few per thread ahead of the writing.
+    pub fn take_from<S, K>(&mut self, input: &mut S, ctx: &crate::Context, keep: K, limit: u64) -> Result<()>
+    where
+        S: crate::Source,
+        K: Fn(&Record) -> bool + Sync,
+    {
+        if self.n >= limit {
+            return Ok(());
+        }
+        let want = crate::Want::all();
+        crate::par::ordered(
+            4 * rayon::current_num_threads().max(1),
+            || input.next_chunk(&want),
+            |c| -> Result<Vec<Record>> {
+                let mut recs = crate::Records::new();
+                S::decode(&c, &want, ctx, &mut recs)?;
+                let mut v = recs.into_vec();
+                v.retain(|r| keep(r));
+                Ok(v)
+            },
+            |v| {
+                let room = (limit - self.n).min(v.len() as u64) as usize;
+                Ok(self.extend(v.into_iter().take(room)) && self.n < limit)
+            },
+        )
+    }
+
+    fn send(&mut self) -> bool {
+        let groups = std::mem::take(&mut self.groups);
+        self.tx.as_ref().is_some_and(|t| t.send(groups).is_ok())
+    }
+
+    /// Sends what is left.
+    fn finish(mut self) {
+        if !self.group.is_empty() {
+            let g = std::mem::take(&mut self.group);
+            self.groups.push(g);
+        }
+        if !self.groups.is_empty() {
+            self.send();
+        }
+    }
+}
+
+/// Writes CRAM from records given in order: `fill` runs on a thread of its own and hands them
+/// to the [`Feed`], which cuts them into containers of up to [`RECORDS_PER_CONTAINER`] records
+/// or [`BASES_PER_CONTAINER`] bases. The encoder learns its codecs from the first container
+/// ([`Encoder`]); the rest are encoded on a pool of their own, as many threads as rayon's, and
+/// written in order to `out` on this thread. The file is the same for any number of threads.
+/// Returns how many records were written and the index ([`crate::index::Crai::write`] saves
+/// it). An error from writing stops `fill` (the feed refuses records) and is returned first.
+///
+/// The encoding has a pool of its own so that `fill` may read with rayon's (as
+/// [`Feed::take_from`] and the walkers in [`crate::par`] do): their workers can all be waiting
+/// on a reader that waits on `fill`, and encoding on that pool would then never start.
+///
+/// ```no_run
+/// let fasta = mmst::Fasta::open("ref.fa")?;
+/// let mut input = mmst::open("aln.bam")?;
+/// let header = mmst::Source::header(&input).clone();
+/// let ctx = mmst::Context { header: Some(&header), reference: Some(&fasta), ..Default::default() };
+/// let out = std::fs::File::create("mapq30.cram")?;
+/// let (n, index) = mmst::write::stream(out, &header, Some(&fasta), &Default::default(), |feed| {
+///     feed.take_from(&mut input, &ctx, |r| r.mapq >= 30, u64::MAX)
+/// })?;
+/// index.write("mapq30.cram.crai")?;
+/// println!("{n} records");
+/// # Ok::<(), mmst::Error>(())
+/// ```
+pub fn stream<W, F>(out: W, header: &SamHeader, reference: Option<&dyn Reference>, o: &Options, fill: F) -> Result<(u64, Crai)>
+where
+    W: Write,
+    F: FnOnce(&mut Feed) -> Result<()> + Send,
+{
+    use rayon::prelude::*;
+    let threads = rayon::current_num_threads().max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("mmst-cram-{i}"))
+        .build()
+        .map_err(|e| Error::Format(format!("thread pool: {e}")))?;
+    // a message is a container per thread; one waits while the last is encoded
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Vec<Record>>>(1);
+    std::thread::scope(|sc| {
+        let filler = sc.spawn(move || -> Result<u64> {
+            let rg = header.read_groups.iter().map(|g| g.len() + 4).collect();
+            let mut feed = Feed { group: Vec::new(), bases: 0, rg, groups: Vec::new(), per_message: threads, tx: Some(tx), n: 0 };
+            fill(&mut feed)?;
+            let n = feed.n;
+            feed.finish();
+            Ok(n)
+        });
+        let written = (|| -> Result<Crai> {
+            let mut w = Writer::with_options(out, header, o)?;
+            let mut enc = Encoder::new(*o);
+            let mut learned = false;
+            for groups in &rx {
+                let mut rest = &groups[..];
+                if !learned && let Some((first, more)) = groups.split_first() {
+                    w.write(enc.learn(first, header, reference)?)?;
+                    learned = true;
+                    rest = more;
+                }
+                let enc = &enc;
+                let encoded = pool.install(|| rest.par_iter().map(|g| enc.encode(g, header, reference)).collect::<Result<Vec<_>>>())?;
+                for e in encoded {
+                    w.write(e)?;
+                }
+            }
+            w.finish()
+        })();
+        // on an error the feed's next send fails, and `fill` stops
+        drop(rx);
+        let filled = filler.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        let index = written?;
+        Ok((filled?, index))
+    })
+}
+
+/// A source read in chunks the size of a container where its format allows
+/// ([`crate::Source::next_chunk_of`]).
+struct Containers<'a, S>(&'a mut S);
+
+impl<S: crate::Source> crate::Source for Containers<'_, S> {
+    type Chunk = S::Chunk;
+    fn header(&self) -> &SamHeader {
+        self.0.header()
+    }
+    fn next_chunk(&mut self, want: &crate::Want) -> Result<Option<S::Chunk>> {
+        self.0.next_chunk_of(want, RECORDS_PER_CONTAINER, BASES_PER_CONTAINER)
+    }
+    fn decode(c: &S::Chunk, want: &crate::Want, ctx: &crate::Context, out: &mut crate::Records) -> Result<()> {
+        S::decode(c, want, ctx, out)
+    }
+}
+
+/// Converts any input (CRAM, BAM or SAM: a [`crate::Source`]) to CRAM, a container per
+/// chunk of the input: a CRAM file's containers, a BAM file's records cut at
+/// [`RECORDS_PER_CONTAINER`] records or [`BASES_PER_CONTAINER`] bases (up to 0.3.0, a few MB of
+/// the file), a SAM file's chunks of lines ([`crate::Source::next_chunk_of`]). Each chunk is
+/// decoded and encoded on rayon's pool, holding the records `keep` passes (fewer, where it
+/// drops some), the encoder learns its codecs from the first ([`Encoder`]), and containers are
+/// written in order. `ctx` gives the header, the reference (needed for mapped reads) and the
+/// name prefix. Returns how many records were written and the index
+/// ([`crate::index::Crai::write`] saves it as `OUT.cram.crai`). The output is the same for any
+/// number of threads.
 pub fn convert_with<S, W, K>(input: &mut S, ctx: &crate::Context, out: W, o: &Options, keep: K) -> Result<(u64, crate::index::Crai)>
 where
     S: crate::Source,
     W: Write,
     K: Fn(&Record) -> bool + Sync,
 {
+    use crate::Source;
+    let mut input = Containers(input);
     let header = input.header().clone();
     let reference = ctx.reference;
     let want = crate::Want::all();
@@ -1153,7 +1354,7 @@ where
     let mut first = crate::Records::new();
     while let Some(chunk) = input.next_chunk(&want)? {
         first.clear();
-        S::decode(&chunk, &want, ctx, &mut first)?;
+        Containers::<S>::decode(&chunk, &want, ctx, &mut first)?;
         let sub = kept(&first);
         let recs: &[Record] = sub.as_deref().unwrap_or(&first);
         if !recs.is_empty() {
@@ -1165,7 +1366,7 @@ where
     let enc = enc;
     let mut err = None;
     crate::par::for_each_container_with(
-        input,
+        &mut input,
         4 * rayon::current_num_threads(),
         &want,
         ctx,
@@ -1189,6 +1390,23 @@ where
         return Err(e);
     }
     Ok((n, w.finish()?))
+}
+
+/// [`convert_with`] for the first `n` records `keep` passes, in file order. With a limit
+/// (`n` below `u64::MAX`) the records go through [`stream`], into containers of up to
+/// [`RECORDS_PER_CONTAINER`] records or [`BASES_PER_CONTAINER`] bases.
+pub fn convert_first<S, W, K>(input: &mut S, ctx: &crate::Context, out: W, o: &Options, keep: K, n: u64) -> Result<(u64, crate::index::Crai)>
+where
+    S: crate::Source,
+    W: Write,
+    K: Fn(&Record) -> bool + Sync,
+{
+    if n == u64::MAX {
+        return convert_with(input, ctx, out, o, keep);
+    }
+    let header = input.header().clone();
+    let keep = &keep;
+    stream(out, &header, ctx.reference, o, |feed| feed.take_from(input, ctx, keep, n))
 }
 
 /// Converts a file of any format to a CRAM file (CRAM 3.1 by default; see

@@ -533,8 +533,10 @@ impl Batch {
     }
 }
 
-/// Blocks per job handed to a compression thread (about 2 MiB).
-const BLOCKS_PER_JOB: usize = 32;
+/// Blocks per job handed to a compression thread (about 0.5 MiB; 2 MiB up
+/// to 0.3.0). Jobs only group blocks for the threads, so the file does not
+/// depend on it; the writer holds a few jobs per thread.
+const BLOCKS_PER_JOB: usize = 8;
 
 /// A position in the uncompressed stream: (block number, offset in it).
 type At = (u64, u64);

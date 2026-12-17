@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.3.1 (Lactuca) - 2026-12-17
+
+Less memory on BAM input; regions written to CRAM; CRAM containers cut as
+samtools cuts them.
+
+- BAM input takes 3 to 10 times less memory (BM-01). The reader inflated
+  4 MB batches of BGZF blocks and handed each on whole, 12 to 14 MB of
+  records, and the commands keep 2 to 4 such chunks per thread in flight; it
+  now reads batches of 128 KB, up to 8 per thread inflating. On whole ToL
+  files (job nodes, 8 threads, 4 for `index`), against 0.3.0 and samtools
+  1.20: `index` of a 70 GB Hi-C BAM 116 MB (0.3.0: 0.90 GB; samtools 60 MB),
+  `index -c` 130 MB (0.50 GB), `flagstat` 114 to 130 MB (0.72 GB), `index`
+  of a raw HiFi BAM 0.18 GB (0.61 GB), `view -b` of it 216 MB (1.34 GB),
+  `fastq` 190 to 356 MB (1.9 to 3.5 GB). Outputs are unchanged (indexes,
+  flagstat, BAM and FASTQ the same bytes as 0.3.0's and samtools'). The
+  cost is time on busy nodes (loads of 130 to 360): `flagstat` and `index`
+  took 3 to 20% more than 0.3.0 on cached files (HiFi `flagstat` 12.8 s
+  against 11.4 s, samtools 16.7 s; HiFi `index` about 18% more, the most),
+  and a cold `flagstat` of the 70 GB BAM 5 to 30% more in four runs (100 to
+  131 s against 91 to 106 s); `fastq` took the same or less (HiFi 35.9 s
+  against 43.4 s, samtools 116 s). On a quiet machine the new reader is the
+  faster. Fewer batches in flight, or bigger, were no faster; 32 per thread
+  recovered about half the time with 2.5 times the memory. A record split across batches no longer copies the
+  bytes gathered so far again with each batch (quadratic in a very long
+  record). The BAM writer hands its threads 8 blocks at a time (32 up to
+  0.3.0); its files are unchanged.
+- `view FILE REGION... -o OUT.cram` (or `-C`, `-O cram`) writes the
+  regions' records to CRAM, as samtools does: of a CRAM through its `.crai`,
+  of a BAM through its `.bai` or `.csi`, with `-f`, `-F`, `-q`, `-n` and
+  `--write-index`. 0.3.0 refused (WC-01). On whole ToL files the records
+  were samtools' (two regions, out of order, of a Hi-C CRAM; a PacBio CRAM's
+  chromosome; regions of a PacBio BAM with `-F 0x900 -q 5` and an unknown
+  name), and the `.crai` lists the containers samtools' does; it is
+  `samtools index`'s of the file where samtools will index it (it refuses a
+  file whose regions run out of order, which `view --write-index` indexes
+  in both). The Hi-C regions took 9.6 to 11.7 s against samtools' 6.8 to
+  7.0 s; the PacBio BAM's regions 7.4 to 10.5 s against 8.4 to 11.3 s.
+- CRAM written from BAM, and from regions and `-n`, goes in containers as
+  samtools makes them: up to 10,000 records, or until the records' bases and
+  tags reach 5,000,000, the bases being SEQ's length (or the CIGAR's query
+  length for a record without SEQ) and the tags their bytes in BAM, `RG`
+  included. This is htslib's rule as found from where samtools cuts: the
+  same containers on a PacBio CRAM's region (28 of 28), 40,000 raw HiFi
+  reads from BAM, reads with 10 kB tags and records without SEQ. Up to 0.3.0
+  a container held a few MB of the BAM file. A whole CRAM file keeps its
+  containers and a whole SAM file has one per 4 MB of text, as before.
+  samtools also starts a container at each new reference unless its
+  containers are small; mmst lets one run on into the next reference, as
+  0.3.0 did. A whole raw HiFi BAM (9 GB) to CRAM took 144 to 165 s and
+  1.37 GB, against 0.3.0's 118 to 137 s and 3.8 GB (samtools 213 to 232 s,
+  0.53 to 0.79 GB); a Hi-C CRAM written again is 0.3.0's file, byte for
+  byte.
+- RG-01: regions of a CRAM file were read by a parser of mmst's own, so an
+  unknown or invalid region stopped mmst with an error, where samtools warns
+  and carries on, and htslib's `{NAME}`, `NAME:-END` and `.` were not
+  understood (BAM used htslib's parser already). CRAM now reads regions as
+  samtools does, for SAM, `-c`, BAM and CRAM output alike: k/M/G suffixes,
+  `*`, `.`, and `region "X" specifies an invalid region or unknown
+  reference; continuing` for the rest.
+- In the library (additions): `write::stream` writes CRAM from records given
+  in order through a `write::Feed` (`push`, `extend`, `take_from`),
+  encoding on a pool of its own; `write::convert_first`;
+  `write::RECORDS_PER_CONTAINER` and `BASES_PER_CONTAINER`;
+  `Source::next_chunk_of` (a default method: chunks the size of a
+  container where the format allows) and `bam::Reader::next_records`.
+- Tests: RG-01, WC-01 (now regions written to CRAM, against samtools'
+  records, on 1 and 4 threads, with `--write-index`), BM-01 (a BAM's chunks
+  are a few blocks), and container sizes (records, bases, tags, no SEQ;
+  whole files, regions and `-n`); 121 in all. `dev/bam-memory/whole.sh`
+  compares whole ToL files with 0.3.0 and samtools.
+
 ## 0.3.0 (Harpalyce) - 2026-12-16
 
 Writing BAM, with its index; BAM indexes (`.bai`, `.csi`), BAM region

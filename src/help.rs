@@ -63,17 +63,19 @@ Usage:
 FILE is CRAM, BAM or SAM (plain or gzip). SAM lines are those samtools view
 prints; without -h or -H, only records.
 
-Regions (CRAM with an index, FILE.cram.crai; make one with 'mmst index'):
+Regions (with an index: FILE.cram.crai, or FILE.bam.csi or FILE.bam.bai as
+samtools looks for them; make one with 'mmst index'):
   chr             a whole sequence
-  chr:FROM-TO     1-based and inclusive; commas allowed (chr1:1,000,000-2,000,000)
+  chr:FROM-TO     1-based and inclusive; commas and k/M/G allowed
+                  (chr1:1,000,000-2,000,000, chr1:1.5M-2M)
   chr:FROM        from FROM to the end
+  chr:-TO         from the start to TO
+  {name}:FROM-TO  for names with ':' in them
   '*'             unmapped reads without a position (quote it in the shell)
-Records overlapping each region are printed, region by region, in file order.
-BAM takes regions too, with an index (FILE.bam.csi or FILE.bam.bai, as
-samtools looks for them): also chr:-TO, k/M/G suffixes (chr1:1.5M-2M),
-{name}:FROM-TO for names with ':' in them, and '.' (the whole file). As
-samtools, a region that is invalid or names no sequence is skipped with a
-warning, and a record in two regions is printed twice.
+  .               the whole file
+Records overlapping each region are printed, region by region, in file order,
+so a record in two regions is printed twice. As samtools, a region that is
+invalid or names no sequence is skipped with a warning.
 
 Options:
   -T REF.fa       reference FASTA (plain or BGZF with a .fai, or gzip). CRAM
@@ -97,8 +99,8 @@ Options:
                   size and the first and last MiB)
 
 Writing CRAM:
-  -o OUT.cram     write CRAM instead of SAM (-f, -F and -q still apply;
-                  regions are not written to CRAM yet: write them as BAM)
+  -o OUT.cram     write CRAM instead of SAM (regions, -f, -F, -q and -n
+                  still apply)
   --write-index   also write OUT.cram.crai (-o OUT.cram##idx##NAME names it
                   NAME, as in samtools)
   --cram-version V
@@ -107,9 +109,12 @@ Writing CRAM:
   -l LEVEL        1-9 (default 5): the gzip level tried alongside rANS; from
                   7 (CRAM 3.0: from 5), bzip2 is tried too (a few percent
                   smaller, slower)
-  Records decode exactly as written, tags in their order. The codecs for
-  each kind of data are chosen on the first container and reused, so the
-  file is the same whatever the number of threads.
+  Records decode exactly as written, tags in their order, in containers of
+  10,000 records or 5 million bases, whichever comes first (samtools'
+  defaults). A whole CRAM file keeps its containers, and a whole SAM file
+  has one per 4 MB of text; -f, -F and -q leave them smaller. The codecs
+  for each kind of data are chosen on the first container and reused, so
+  the file is the same whatever the number of threads.
 
 Writing BAM:
   -o OUT.bam      write BAM (-f, -F, -q, -n, -H and regions still apply)
@@ -152,6 +157,8 @@ Examples:
   mmst view aln.cram -T ref.fa -o aln.bam##idx##aln.bam.bai --write-index
                                                 CRAM to BAM with a .bai
   mmst view aln.bam chr2:1-5000000 -o part.bam  a region of an indexed BAM, as BAM
+  mmst view aln.cram chr2 chr5:1-1M -T ref.fa -o part.cram --write-index
+                                                regions of a CRAM, as indexed CRAM
   mmst view aln.cram chr1 -T ref.fa -u | samtools sort -o chr1.bam
                                                 uncompressed BAM into a pipe
 

@@ -122,10 +122,16 @@ fn a_failure_prints_the_summary_and_the_error_naming_the_file_at_every_level() {
     let (o, err) = run(mmst(&["flagstat", &data("v30.bam"), "--frobnicate"]));
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(err, "mmst: flagstat: unknown option --frobnicate (mmst flagstat --help lists them)\n");
-    // as is an unknown region (found once the header is read): an error, after the summary
-    let (o, err) = run(mmst(&["view", &data("v30.cram"), "chrZ", "-T", &data("ref.fa"), "--quiet"]));
+    // an error found once the header is read (regions of a BAM file without an index): after
+    // the summary
+    let (o, err) = run(mmst(&["view", &data("v30.bam"), "chrA", "--quiet"]));
     assert_eq!(o.status.code(), Some(1));
-    assert!(err.ends_with("mmst: error: unknown region chrZ\n"), "{err}");
+    assert!(err.trim_end().ends_with(&format!("(make one with 'mmst index {}')", data("v30.bam"))), "{err}");
+    // an unknown region is a warning, as in samtools, for CRAM as for BAM (RG-01; up to 0.3.0 an
+    // error for CRAM)
+    let (o, err) = run(mmst(&["view", &data("v30.cram"), "chrZ", "-T", &data("ref.fa"), "--quiet"]));
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(err, "mmst: warning: region \"chrZ\" specifies an invalid region or unknown reference; continuing\n");
 }
 
 #[test]
