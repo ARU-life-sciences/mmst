@@ -7,8 +7,8 @@ pub const OVERVIEW: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ": my minimal SAM/BAM/CRAM toolkit
 
-Reads CRAM (3.0, 3.1), BAM and SAM (plain or gzip); writes SAM, FASTQ and
-CRAM. Where samtools has the same command, the output is byte-identical to
+Reads CRAM (3.0, 3.1), BAM and SAM (plain or gzip); writes SAM, BAM, FASTQ
+and CRAM. Where samtools has the same command, the output is byte-identical to
 samtools 1.20's, apart from the provenance record (below). Each command
 decodes only the fields it needs, and skips on disk the parts of a CRAM file
 it does not need.

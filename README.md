@@ -137,8 +137,8 @@ single runs or medians); the scripts are in `dev/`. Outputs match samtools 1.20'
 
 - Reading CRAM: every codec but lzma.
 - Writing CRAM: rANS Nx16, the name tokeniser and gzip (bzip2 too at high levels), not fqzcomp or
-  arith (samtools' "small" and "archive" profiles). Files were about 3% bigger than samtools' on
-  the two measured.
+  arith (samtools' "small" and "archive" profiles). A Hi-C CRAM came out 3% smaller than samtools',
+  HiFi reads 39% bigger (rANS on their bases, where samtools uses gzip).
 - No reference lookup by `@SQ M5` (htslib's `REF_PATH`, `REF_CACHE`): give `-T`.
 - Input is a file: standard input (`-`) is not read.
 - `contacts` and `blocks` need CRAM.
